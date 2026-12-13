@@ -122,12 +122,28 @@ class GitHubProvider{
   if(!runs.length)return {state:'submitted',message:'GitHub accepted the commit; its deployment run has not appeared.'};const run=runs.sort((a,b)=>b.run_attempt-a.run_attempt||b.id-a.id)[0];
   if(run.status!=='completed')return {state:'deploying',runURL:run.html_url,message:'GitHub Pages is deploying the accepted commit.'};
   if(run.conclusion!=='success')return {state:['cancelled','timed_out'].includes(run.conclusion)?run.conclusion:'failed',runURL:run.html_url,message:'GitHub accepted the commit, but deployment '+run.conclusion+'.'};
-  let page,latest;try{page=await this.request('GET',this.base+'/pages/deployments/'+tx.commit);latest=await this.request('GET',this.base+'/deployments?environment=github-pages&per_page=100');}catch{return {state:'unverified',message:'Workflow completed; Pages deployment identity could not be verified.'};}
-  if(page.status!=='succeed')return {state:page.status==='failed'?'failed':'deploying',message:'Workflow completed; Pages deployment is '+page.status+'.'};
+  let page,latest;try{
+   if(!tx.expectedLive.absent)page=await this.request('GET',this.base+'/pages/deployments/'+tx.commit);
+   latest=await this.request('GET',this.base+'/deployments?environment=github-pages&per_page=100');
+  }catch{return {state:'unverified',message:'Workflow completed; Pages deployment identity could not be verified.'};}
+  if(!tx.expectedLive.absent&&page?.status!=='succeed')return {state:page?.status==='failed'?'failed':'deploying',message:'Workflow completed; Pages deployment is '+(page?.status||'unverified')+'.'};
   if(!Array.isArray(latest)||!latest.length)return {state:'unverified',message:'Current deployment evidence is unavailable.'};
   if(latest[0].sha!==tx.commit)return {state:'superseded',message:'A different commit has a newer Pages deployment.'};
   try{
-   const expected=tx.expectedLive,url=this.siteOrigin+expected.url,response=await this.#transport({method:'GET',url:url+'?lilamaya_publication='+tx.commit,headers:{Accept:'text/html','Cache-Control':'no-cache'}});
+   const expected=tx.expectedLive,url=this.siteOrigin+expected.url;
+   if(expected.absent){
+    if(expected.siteOrigin!==this.siteOrigin||!Number.isSafeInteger(latest[0].id))return {state:'unverified',message:'The reviewed Pages deployment could not be identified.'};
+    const statuses=await this.request('GET',this.base+'/deployments/'+latest[0].id+'/statuses');
+    const state=Array.isArray(statuses)&&statuses[0]?.state;
+    if(['failure','error'].includes(state))return {state:'failed',message:'GitHub accepted the removal, but Pages deployment failed.'};
+    if(state!=='success')return {state:['queued','pending','in_progress','waiting'].includes(state)?'deploying':'unverified',message:'Pages deployment success has not been verified.'};
+    for(const p of expected.absent){
+     const response=await this.#transport({method:'GET',url:this.siteOrigin+p+'?lilamaya_publication='+tx.commit,headers:{Accept:'text/html','Cache-Control':'no-cache'}});
+     if(response.status!==404)return {state:'unverified',message:'Deployment completed, but a reviewed page or redirect is still reachable.'};
+    }
+    return {state:'live',message:'Live removal verified. The reviewed page and redirects return 404.'};
+   }
+   const response=await this.#transport({method:'GET',url:url+'?lilamaya_publication='+tx.commit,headers:{Accept:'text/html','Cache-Control':'no-cache'}});
    const digest=b=>crypto.createHash('sha256').update(b).digest('hex');if(response.status!==200||digest(response.bytes)!==expected.htmlHash)return {state:'unverified',message:'Deployment completed, but the live page does not match the reviewed build.'};
    for(const [p,hash]of Object.entries(expected.assets)){const asset=await this.#transport({method:'GET',url:this.siteOrigin+p+'?lilamaya_publication='+tx.commit,headers:{'Cache-Control':'no-cache'}});if(asset.status!==200||digest(asset.bytes)!==hash)return {state:'unverified',message:'A required live asset is missing or differs from the reviewed build.'};}
    return {state:'live',liveURL:url,message:'The accepted commit, deployment, public page and required assets were verified.'};

@@ -17,12 +17,16 @@ function ledgerFor(raw){
  return ledger;
 }
 function classify(raw){const c=catalog({},context(raw.files));return {catalog:c,ledger:ledgerFor(raw)};}
-function build(files,selected,permalink,work){
+function buildSite(files,work){
  const root=fs.mkdtempSync(path.join(work,'hugo-')),site=path.join(root,'site'),out=path.join(root,'public');fs.mkdirSync(site,{mode:0o700});
  for(const [p,b]of Object.entries(files))if(p==='hugo.toml'||['content/','layouts/','assets/','static/','data/'].some(prefix=>p.startsWith(prefix))){safePathForSite(p);const dest=path.join(site,p);fs.mkdirSync(path.dirname(dest),{recursive:true});fs.writeFileSync(dest,b,{flag:'wx'});}
  const env={PATH:'/usr/bin:/bin',HOME:root,LANG:'C.UTF-8',TZ:'UTC',HUGO_SECURITY_HTTP_URLS:'none',HUGO_SECURITY_HTTP_METHODS:'none',HUGO_SECURITY_FUNCS_GETENV:'^HUGO_',HUGO_SECURITY_EXEC_ALLOW:'^$'};
  let log;try{log=cp.execFileSync('/usr/bin/hugo',['--source',site,'--destination',out,'--cacheDir',path.join(root,'cache'),'--minify','--printPathWarnings'],{env,encoding:'utf8',timeout:60000,maxBuffer:4*1024*1024,stdio:['ignore','pipe','pipe']});}catch{fail('Candidate Hugo build failed; nothing submitted');}
  fs.writeFileSync(path.join(root,'build.log'),log);
+ return {root,out};
+}
+function build(files,selected,permalink,work){
+ const {root,out}=buildSite(files,work);
  const page=path.join(out,decodeURIComponent(permalink).replace(/^\//,''),'index.html');if(!fs.existsSync(page))fail('Hugo did not render the selected page (check draft/publication dates)');
  const html=fs.readFileSync(page),siteOrigin=new URL(files['hugo.toml'].toString().match(/^baseURL\s*=\s*"([^"]+)"/m)?.[1]||'https://invalid.invalid/').origin;
  const assets={};
@@ -46,6 +50,7 @@ function build(files,selected,permalink,work){
 }
 function safePathForSite(p){if(typeof p!=='string'||p.startsWith('/')||p.split('/').some(x=>!x||x==='.'||x==='..')||/[\\\0]/.test(p))fail('Unsafe candidate dependency path');}
 function prepare({localRoot,remote,expectedFoundationId,documentRequest:r}){
+ if(r.removal)return require('./removal-plan.cjs').prepare({localRoot,remote,expectedFoundationId,request:r});
  const raw=readRemote(remote),base=classify(raw);if(r.expectedRemoteParent!==raw.parent)fail('Remote parent changed');
  const foundationId=hash(canonical({parent:raw.parent,tree:raw.tree}));if(expectedFoundationId&&expectedFoundationId!==foundationId)fail('Remote foundation changed');
  const p=profiles.profile(r.selected),bytes=read(localRoot,r.selected);if(hash(bytes)!==r.expectedSourceHash)fail('Stale saved manuscript');
@@ -102,4 +107,4 @@ function verify(plan,{localRoot,remote}){
  if(canonical(plan.review)!==canonical(plan.approvedReview))fail('Exact review confirmation required');
  const fresh=prepare({...plan.request,localRoot,remote});const plain=clone(plan);delete plain.approvedReview;if(canonical(fresh)!==canonical(plain))fail('Reviewed source, dependencies, parent or plan changed');return true;
 }
-module.exports={prepare,verify,classify,build,LEDGER};
+module.exports={prepare,verify,classify,build,buildSite,LEDGER};

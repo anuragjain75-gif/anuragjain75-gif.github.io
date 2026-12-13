@@ -86,7 +86,7 @@ function readLocalFile(relative) {
     const s = snapshot(`${dir.path}/${name}`); try { return {content:s.bytes.toString("utf8"),sha:s.sha}; } finally { s.close(); }
   } finally { dir.close(); }
 }
-function saveLocalFile(relative, content, expectedSha, validateDependency = () => {}) {
+function saveLocalFile(relative, content, expectedSha, validateDependency = () => {}, {retainBackups=false} = {}) {
   if (!/^LOCAL:[a-f0-9]{64}$/.test(expectedSha)) throw saveFailure(storageError(409,"A current local revision is required. Preserve your draft before reviewing the disk version."),
     {kind:"stale-conflict",code:"REVISION_REQUIRED",publication:"none",recovery:{required:false,lockRetained:false}});
   const dir = directory(nodePath.dirname(relative));
@@ -138,10 +138,12 @@ function saveLocalFile(relative, content, expectedSha, validateDependency = () =
       catch(restoreError) { throw assetError; } // Existing recovery reporting preserves the backup.
       throw assetError;
     }
-    try {
-      const names=fs.readdirSync(backupDir.path).filter(n=>n.startsWith(`${name}.`)&&n.endsWith(".bak")).sort().reverse();
-      for(const old of names.slice(30)) { const p=`${backupDir.path}/${old}`, identity=fs.lstatSync(p); if(!identity.isFile()||identity.isSymbolicLink()) throw storageError(403,"Unsafe backup entry; retention stopped."); ownedUnlink(p,identity); }
-    } catch(e) { console.warn("Old backup cleanup warning:",e.message); }
+    if(!retainBackups){
+      try {
+        const names=fs.readdirSync(backupDir.path).filter(n=>n.startsWith(`${name}.`)&&n.endsWith(".bak")).sort().reverse();
+        for(const old of names.slice(30)) { const p=`${backupDir.path}/${old}`, identity=fs.lstatSync(p); if(!identity.isFile()||identity.isSymbolicLink()) throw storageError(403,"Unsafe backup entry; retention stopped."); ownedUnlink(p,identity); }
+      } catch(e) { console.warn("Old backup cleanup warning:",e.message); }
+    }
     return sha;
   } catch(e) {
     if(displaced) {
@@ -1294,7 +1296,9 @@ function metadataSourceSnapshot() {
 }
 // Reuse pinned-directory reads and signature validation; never follow arbitrary resource URLs.
 function heroAssetSnapshot(documentPath, reference, expected) {
-  metadataPatch.validHero(reference);
+  // Publishing already supports a root hero in older bundles. Keep its
+  // revision check on body-only saves without expanding the metadata editor.
+  if(typeof reference!=='string'||!/^hero\.(?:jpg|jpeg|png|webp)$/i.test(reference))metadataPatch.validHero(reference);
   if(typeof reference!=='string'||!/^content\/(essays|paintings)\/[a-z0-9-]+\/index\.md$/.test(documentPath))throw storageError(400,'Hero images require an Essay or Painting bundle');
   const path=nodePath.posix.dirname(documentPath)+'/'+reference;
   const dir=directory(nodePath.posix.dirname(path));
@@ -1309,7 +1313,6 @@ function validateHeroDependency(path,content,intent){
   if(!content.startsWith('---'))return;
   const data=metadataPatch.parse(content).data;
   if(!Object.hasOwn(data,'hero'))return;
-  metadataPatch.validHero(data.hero);
   if(data.hero!==false){
     if(!intent?.heroAsset||typeof intent.heroAsset.sha!=='string')throw storageError(400,'A reviewed hero asset revision is required');
     heroAssetSnapshot(path,data.hero,intent.heroAsset);
@@ -1401,7 +1404,7 @@ const publicationTarget={owner:GITHUB_OWNER,repo:GITHUB_REPO,branch:GITHUB_BRANC
 const publicationArgs=process.argv.slice(2);
 const prepareOnly=publicationArgs.length===4&&publicationArgs[2]==='--prepare-publish';
 const controlledPublication=require('./publishing/controlled-startup.cjs').publicationOptions(prepareOnly?publicationArgs.slice(0,2):publicationArgs,publicationTarget);
-const publisher=require('./publishing/service.cjs').createPublisher({root:repositoryRoot,storage:{directory,snapshot,readLocalFile},catalog:()=>listLocalDocuments(),...publicationTarget,...controlledPublication});
+const publisher=require('./publishing/service.cjs').createPublisher({root:repositoryRoot,storage:{directory,snapshot,readLocalFile,saveLocalFile},deletion,catalog:()=>listLocalDocuments(),...publicationTarget,...controlledPublication});
 
 // Serve only the desk and its built assets on the private publication origin.
 function serveWritingDesk(req,res){
@@ -1455,16 +1458,16 @@ const server = http.createServer(async (req, res) => {
     return;
   }
 
-  if(req.method==='POST'&&['/api/delete-entry/prepare','/api/delete-entry/confirm'].includes(req.url)){
+  if(req.method==='POST'&&['/api/delete-entry/prepare','/api/delete-entry/confirm','/api/delete-entry/status'].includes(req.url)){
     try{
       authorizeDeletion(req);
       const request=JSON.parse(await readRequestBody(req,16384));
-      let result;
-      if(req.url.endsWith('/prepare')){
-        require('./editor-delete.js').entryPath(request.path);
-        const loaded=readLocalFile(request.path);
-        result={ok:true,review:deletion.prepare(request.path,request.sha,matter(loaded.content).data.title)};
-      }else result=deletion.execute(request);
+      require('./editor-delete.js').entryPath(request.path);
+      if((request.action||request.operation||req.url.endsWith('/status'))&&
+        (req.headers.origin!=='http://'+req.headers.host||req.headers['sec-fetch-site']!=='same-origin'))throw storageError(403,'Website removal requires the private Writing Desk origin.');
+      const service=publisher.removal();
+      const result=req.url.endsWith('/prepare')?{ok:true,review:await service.prepare(request)}:
+        req.url.endsWith('/status')?await service.status(request.operation,request.path):await service.confirm(request);
       res.writeHead(200,{'Content-Type':'application/json','Cache-Control':'no-store'});res.end(JSON.stringify(result));
     }catch(error){
       res.writeHead(error.statusCode||409,{'Content-Type':'application/json','Cache-Control':'no-store'});

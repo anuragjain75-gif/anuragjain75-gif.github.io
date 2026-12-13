@@ -9,8 +9,8 @@ const {AttemptPermit}=require('./attempt-permit.cjs');
 const random=()=>crypto.randomBytes(24).toString('hex');
 const fail=(message,statusCode=409)=>Object.assign(Error(message),{statusCode});
 function put(root,p,bytes){const dest=path.join(root,p);fs.mkdirSync(path.dirname(dest),{recursive:true,mode:0o700});fs.writeFileSync(dest,bytes,{mode:0o600,flag:'wx'});}
-function createPublisher({root,storage,catalog,owner,repo,branch='main',provider=new GitHubProvider({owner,repo,branch}),stateRoot=defaultStateRoot(),controlledAttempts=false}={}){
- let initialized=false,engine,permits;const tickets=new Map(),sessions=new Map(),directRuns=new Set();
+function createPublisher({root,storage,catalog,deletion,owner,repo,branch='main',provider=new GitHubProvider({owner,repo,branch}),stateRoot=defaultStateRoot(),controlledAttempts=false}={}){
+ let initialized=false,engine,permits,removals;const tickets=new Map(),sessions=new Map(),directRuns=new Set();
  const init=()=>{if(initialized)return;privateRoot(stateRoot);for(const p of ['journals','captures','snapshots','builds'])privateRoot(path.join(stateRoot,p));engine=new Engine(path.join(stateRoot,'journals'));if(controlledAttempts)permits=new AttemptPermit(stateRoot);initialized=true;};
  function local(p){profiles.profile(p);return storage.readLocalFile(p);}
  function localAsset(p){let dir;try{const parent=path.posix.dirname(p);dir=storage.directory(parent==='.'?'':parent);const f=storage.snapshot(`${dir.path}/${path.posix.basename(p)}`);try{return {bytes:Buffer.from(f.bytes),revision:f.sha};}finally{f.close();}}finally{dir?.close();}}
@@ -20,7 +20,7 @@ function createPublisher({root,storage,catalog,owner,repo,branch='main',provider
   if(tickets.size>64)for(const [id,t]of tickets)if(t.expires<Date.now()&&!t.busy&&!directRuns.has(t.path))tickets.delete(id);
   if(tickets.size>64)throw fail('Too many publication reviews; close old reviews',429);
   const existing=tickets.get(ticket);if(existing){if(existing.path!==p||existing.revision!==sha||existing.direct!==direct)throw fail('Review identity mismatch');return existing;}
-  const parsed=profiles.parse(Buffer.from(current.content),profiles.profile(p));const t={ticket,direct,path:p,revision:sha,title:parsed.data.title,type:profiles.profile(p).type,status:'ready',message:direct?'Validating the saved version…':'Review this explicitly saved version before publishing.',expires:Date.now()+15*60*1000,sourceHash:hash(current.content)};for(const name of fs.readdirSync(engine.journal.root).filter(n=>/^[a-f0-9]{64}$/.test(n))){const op=engine.load(name);if(op.descriptor.plan.manifest.review.path===p&&op.descriptor.plan.request.documentRequest.expectedSourceHash===t.sourceHash&&(op.current.submission==='unknown'||!direct&&op.current.submission==='accepted')){t.operation=name;apply(t,op.current);t.message='Recovered persistent publication status; reconcile if the outcome is uncertain.';}}
+  const parsed=profiles.parse(Buffer.from(current.content),profiles.profile(p));const t={ticket,direct,path:p,revision:sha,title:parsed.data.title,type:profiles.profile(p).type,status:'ready',message:direct?'Validating the saved version…':'Review this explicitly saved version before publishing.',expires:Date.now()+15*60*1000,sourceHash:hash(current.content)};for(const name of fs.readdirSync(engine.journal.root).filter(n=>/^[a-f0-9]{64}$/.test(n))){const op=engine.load(name);if(!op.descriptor.plan.request.documentRequest.removal&&op.descriptor.plan.manifest.review.path===p&&op.descriptor.plan.request.documentRequest.expectedSourceHash===t.sourceHash&&(op.current.submission==='unknown'||!direct&&op.current.submission==='accepted')){t.operation=name;apply(t,op.current);t.message='Recovered persistent publication status; reconcile if the outcome is uncertain.';}}
   tickets.set(ticket,t);return t;
  }
  async function prepare(t){
@@ -162,12 +162,13 @@ function createPublisher({root,storage,catalog,owner,repo,branch='main',provider
    if(url.pathname==='/publishing/prepare')await prepare(t);
    else if(url.pathname==='/publishing/confirm')await confirm(t,input.confirmation);
    else if(url.pathname==='/publishing/cancel'){if(t.busy)throw fail('An operation is in progress');t.status='cancelled';t.confirm=null;t.message='Publication cancelled. The local manuscript is unchanged.';}
-   else if(url.pathname==='/publishing/recover'){init();recover(engine.journal.root);if(!t.operation&&input.operation)t.operation=input.operation;if(engine.load(t.operation).descriptor.plan.manifest.review.path!==t.path)throw fail('Recovery operation belongs to another entry');const state=await engine.reconcile(t.operation,{remote:provider});apply(t,state);}
+   else if(url.pathname==='/publishing/recover'){init();recover(engine.journal.root);if(!t.operation&&input.operation)t.operation=input.operation;const op=engine.load(t.operation);if(op.descriptor.plan.manifest.review.path!==t.path||op.descriptor.plan.request.documentRequest.removal)throw fail('Recovery operation belongs to another review');const state=await engine.reconcile(t.operation,{remote:provider});apply(t,state);}
    else throw fail('Unknown publication operation',404);
    json(res,200,{...publicState(t),review:t.plan?.review,confirmation:t.confirm,confirmationExpires:t.confirmExpires});
   }catch(error){json(res,error.statusCode||409,{error:error.message});}
   return true;
  }
- return {handle,prepare,prepareDirect,confirm,status,createTicket,publicState,provider};
+ function removal(){init();return removals||=require('./removal-service.cjs').createRemovalService({engine,provider,stateRoot,storage,deletion,put,controlledAttempts});}
+ return {handle,prepare,prepareDirect,confirm,status,createTicket,publicState,provider,removal};
 }
 module.exports={createPublisher};

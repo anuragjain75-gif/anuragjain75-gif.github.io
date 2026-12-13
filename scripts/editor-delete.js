@@ -87,12 +87,57 @@ function createDeleteService({directory, snapshot, writeExclusive, busy=()=>fals
     reviews.set(token,{...review,checked});
     return review;
   }
-  function execute({token,path:value,sha,confirmation}) {
+  function checkedReview({token,path:value,sha,confirmation}) {
     const review=reviews.get(token);
     if (!review || review.expires <= clock() || review.path !== value || review.revision !== sha || confirmation !== 'DELETE') throw failure(409,'Deletion review is invalid or expired. Review again.');
     reviews.delete(token);
     const before=inspect(value,sha);
     if (before.identity !== review.checked.identity) throw failure(409,'Entry resources changed after review.');
+    return {review,before};
+  }
+  function backup(request) {
+    const {review,before}=checkedReview(request);
+    const id=uuid();
+    if(!/^[a-f0-9-]{36}$/.test(id)) throw failure(500,'Invalid recovery identifier.');
+    const base=directory(RECOVERY,true);
+    let recovery;
+    try {
+      if(fs.fstatSync(base.fd).mode & 0o077) throw failure(403,'Recovery directory must be private (0700).');
+      fs.mkdirSync(`${base.path}/${id}`,{mode:0o700});
+      recovery=directory(`${RECOVERY}/${id}`);
+      const entry=before.entry, root=`${recovery.path}/entry`;
+      if(entry.bundle) fs.mkdirSync(root,{mode:0o700});
+      for(const item of before.files){
+        const dest=entry.bundle?`${root}/${item.path}`:root;
+        if(item.directory){fs.mkdirSync(dest,{mode:0o700});continue;}
+        const relative=entry.bundle?path.dirname(entry.path)+'/'+item.path:entry.path;
+        const parent=directory(path.dirname(relative));
+        try {
+          const file=snapshot(parent.path+'/'+path.basename(relative));
+          try {
+            if(!same(file.stat,item)||digest(file.bytes)!==item.sha256) throw failure(409,'Entry changed while copying recovery data.');
+            writeExclusive(dest,file.bytes,0o600);
+          } finally {file.close();}
+        } finally {parent.close();}
+      }
+      const recovered=inventory(root,entry.bundle);
+      const portable=rows=>rows.map(({path:relative,directory,sha256})=>({path:entry.bundle?relative:entry.source,directory,sha256}));
+      if(JSON.stringify(portable(recovered))!==JSON.stringify(portable(before.files))||inspect(entry.path,review.revision).identity!==before.identity) throw failure(409,'Recovery copy could not be verified.');
+      for(const folder of recovered.filter(item=>item.directory).reverse()){
+        const fd=fs.openSync(root+'/'+folder.path,fs.constants.O_DIRECTORY|fs.constants.O_RDONLY|fs.constants.O_NOFOLLOW);
+        try{fs.fsyncSync(fd);}finally{fs.closeSync(fd);}
+      }
+      if(entry.bundle){const fd=fs.openSync(root,fs.constants.O_DIRECTORY|fs.constants.O_RDONLY);try{fs.fsyncSync(fd);}finally{fs.closeSync(fd);}}
+      writeExclusive(`${recovery.path}/manifest.json`,JSON.stringify({version:1,id,originalPath:entry.path,title:review.title,type:entry.type,revision:review.revision,bundle:entry.bundle,inventory:recovered,retainedLock:null,copy:true}));
+      writeExclusive(`${recovery.path}/complete.json`,JSON.stringify({id,verified:true,completed:new Date(clock()).toISOString()}));
+      fs.fsyncSync(recovery.fd);fs.fsyncSync(base.fd);
+      return {id,identity:before.identity};
+    } finally {recovery?.close();base.close();}
+  }
+  function execute(request, expectedIdentity, moveId) {
+    const {path:value,sha}=request;
+    const {review,before}=checkedReview(request);
+    if(expectedIdentity && before.identity!==expectedIdentity) throw failure(409,'The saved entry or its resources changed during website removal. Newer edits were preserved.');
     const {entry}=before, docDir=directory(path.dirname(value)), parent=directory(entry.parent);
     const lock=`${docDir.path}/.${path.basename(value)}.save-lock`;
     let lockIdentity, globalIdentity, base, recovery, cardDir, cardFD, attempted=false, complete=false, id;
@@ -103,7 +148,7 @@ function createDeleteService({directory, snapshot, writeExclusive, busy=()=>fals
       if (fs.fstatSync(base.fd).dev !== fs.fstatSync(parent.fd).dev) throw failure(503,'Recovery requires the same filesystem.');
       if (fs.fstatSync(base.fd).mode & 0o077) throw failure(403,'Recovery directory must be private (0700).');
       try {fs.mkdirSync(`${base.path}/.operation-lock`,{mode:0o700});globalIdentity=fs.lstatSync(`${base.path}/.operation-lock`);} catch(error){if(error.code==='EEXIST')throw failure(409,'Another deletion or recovery is in progress.');throw error;}
-      id=uuid();if(!/^[a-f0-9-]{36}$/.test(id))throw failure(500,'Invalid recovery identifier.');
+      id=moveId||uuid();if(!/^[a-f0-9-]{36}$/.test(id))throw failure(500,'Invalid recovery identifier.');
       fs.mkdirSync(`${base.path}/${id}`,{mode:0o700});recovery=directory(`${RECOVERY}/${id}`);
       const manifest={version:1,id,originalPath:value,title:review.title,type:entry.type,revision:sha,created:new Date(clock()).toISOString(),bundle:entry.bundle,inventory:before.files,
         retainedLock:entry.bundle ? {name:'.index.md.save-lock',dev:lockIdentity.dev,ino:lockIdentity.ino} : null};
@@ -141,6 +186,26 @@ function createDeleteService({directory, snapshot, writeExclusive, busy=()=>fals
       if(cardFD!==undefined)fs.closeSync(cardFD);cardDir?.close();recovery?.close();base?.close();parent.close();docDir.close();
     }
   }
-  return {prepare,execute};
+  function completed(id,value,revision){
+    if(!/^[a-f0-9-]{36}$/.test(id))throw failure(409,'Invalid recovery identifier.');
+    const entry=entryPath(value);
+    let recovery,parent;
+    try {
+      recovery=directory(`${RECOVERY}/${id}`);
+      parent=directory(entry.parent);
+      if(fs.existsSync(parent.path+'/'+entry.source))throw failure(409,'A newer local entry exists at this path.');
+      const manifest=JSON.parse(fs.readFileSync(recovery.path+'/manifest.json','utf8'));
+      const complete=JSON.parse(fs.readFileSync(recovery.path+'/complete.json','utf8'));
+      if(manifest.id!==id||manifest.originalPath!==value||manifest.revision!==revision||manifest.bundle!==entry.bundle||complete.id!==id||!complete.verified)throw failure(409,'Recovery evidence needs inspection.');
+      let rows=inventory(recovery.path+'/entry',entry.bundle,manifest.retainedLock);
+      if(!entry.bundle)rows=rows.map(row=>({...row,path:entry.source}));
+      if(JSON.stringify(rows)!==JSON.stringify(manifest.inventory))throw failure(409,'Recovery payload no longer matches its manifest.');
+      return {recoveryId:id};
+    } catch(error) {
+      if(error.code==='ENOENT')return null;
+      throw error;
+    } finally {parent?.close();recovery?.close();}
+  }
+  return {prepare,execute,backup,completed,identity:(value,revision)=>inspect(value,revision).identity};
 }
 module.exports={TYPES,entryPath,createDeleteService};

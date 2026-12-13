@@ -52,10 +52,10 @@ async function deletionRequest(route,body){
   if(!response.ok||!result.ok)throw Object.assign(Error(result.error||'Recovery move was not confirmed.'),{outcome:result.outcome||'uncertain'});
   return result;
 }
-async function prepareDeletion(){
+async function prepareDeletion(choice){
   const blocked=deletionBlocked();if(blocked)throw Error(blocked);
   const identity=currentBufferIdentity(),path=documentPath,sha=documentSha,editor=richEditor;
-  const {review}=await deletionRequest('prepare',{path,sha});
+  const {review}=await deletionRequest('prepare',{path,sha,...choice});
   if(editor!==richEditor||path!==documentPath||sha!==documentSha||identity!==currentBufferIdentity()||deletionBlocked())throw Error('The draft changed during review. Nothing was moved.');
   return review;
 }
@@ -65,9 +65,21 @@ async function confirmDeletion(review,confirmation){
   const editor=richEditor,identity=currentBufferIdentity();deleteBusy=true;renderSaveStatus();
   let result;
   try{
-    result=await deletionRequest('confirm',{token:review.token,path:documentPath,sha:documentSha,confirmation});
+    if(review.operation)rememberRemoval(review);
+    result=await deletionRequest('confirm',{token:review.token,path:documentPath,sha:documentSha,confirmation,...(review.operation?{operation:review.operation}:{})});
+    if(review.operation)monitorRemoval(review,result);
+    if(result.draft===true&&result.path===documentPath&&editor===richEditor&&identity===currentBufferIdentity()){
+      deleteBusy=false;renderSaveStatus();
+      await loadDocument(result.path);
+      return result;
+    }
+    if(result.incomplete)throw Error(result.message||'The website removal is incomplete. Keep your draft and check removal status.');
     if(result.deleted!==true||result.path!==documentPath||!result.recoveryId||editor!==richEditor||identity!==currentBufferIdentity())throw Error('The draft or recovery response changed. Export your draft and inspect recovery.');
   }catch(error){
+    if(review.operation){
+      if(error.outcome==='unchanged')forgetRemoval(review.operation);
+      else monitorRemoval(review,result);
+    }
     if(error.outcome!=='unchanged'){deleteUncertain=true;acknowledgedDiskKnown=false;}
     deleteBusy=false;renderSaveStatus();throw error;
   }
@@ -86,6 +98,51 @@ async function confirmDeletion(review,confirmation){
   document.querySelector('#document-selector').prepend(notice);
   try{await loadDocumentList();document.querySelector('#document-selector').prepend(notice);}
   catch{notice.textContent+=' · Library refresh failed. Reopen the library before selecting another entry.';}
+  return result;
+}
+const removalStorageKey='lilamaya-website-removals';
+const removalMonitors=new Map();
+function storedRemovals(){
+  try{return JSON.parse(localStorage.getItem(removalStorageKey))||{};}catch{return {};}
+}
+function rememberRemoval({operation,path}){
+  localStorage.setItem(removalStorageKey,JSON.stringify({...storedRemovals(),[operation]:path}));
+}
+function forgetRemoval(operation){
+  const saved=storedRemovals();
+  delete saved[operation];
+  localStorage.setItem(removalStorageKey,JSON.stringify(saved));
+}
+function monitorRemoval({operation,path},initial){
+  if(removalMonitors.has(operation))return;
+  const notice=document.createElement('p');notice.className='lilamaya-metadata-note';notice.setAttribute('role','status');
+  const label=document.createElement('span'),retry=document.createElement('button');retry.type='button';retry.textContent='Check removal status';
+  notice.append(label,' ',retry);
+  document.querySelector('#document-selector').before(notice);
+  let timer;
+  function show(state){
+    const deployment={submitted:'Deployment pending.',deploying:'Deployment pending.',live:'Live removal verified.',failed:'Deployment failed.',cancelled:'Deployment cancelled.',timed_out:'Deployment timed out.',superseded:'A newer deployment superseded this update.',unverified:'Live removal is unverified.'};
+    label.textContent=[
+      state.deleted?'Local recovery completed.':state.draft?'Editable local draft kept.':state.recoveryId?'Local recovery copy verified.':'',
+      state.recoveryId?'Recovery ID '+state.recoveryId+'.':'',
+      state.github==='accepted'?'GitHub update completed.':'',
+      state.github==='accepted'?deployment[state.stage]:'',
+      state.incomplete?'Operation incomplete or uncertain.':'',state.message
+    ].filter(Boolean).join(' ');
+    const terminal=['live','failed','cancelled','timed_out','superseded'].includes(state.stage);
+    if(!state.incomplete&&(terminal||['rejected','not-submitted'].includes(state.github))){
+      forgetRemoval(operation);retry.hidden=true;
+    }else if(!terminal)timer=setTimeout(check,state.stage==='unverified'?30000:15000);
+  }
+  async function check(){
+    clearTimeout(timer);retry.disabled=true;
+    try{show(await deletionRequest('status',{operation,path}));}
+    catch{label.textContent='Could not verify website removal. Check the status again when connected.';timer=setTimeout(check,30000);}
+    finally{retry.disabled=false;}
+  }
+  retry.addEventListener('click',check);
+  removalMonitors.set(operation,notice);
+  if(initial)show(initial);else check();
 }
 let socialCardResult=null,socialCardEpoch=0,socialCardBusy=false;
 function renderSocialCard(){
@@ -1599,6 +1656,7 @@ async function loadEditor() {
     await loadDocumentList();
     await loadCreationThemes();
     showLibraryScreen();
+    for(const [operation,path] of Object.entries(storedRemovals()))monitorRemoval({operation,path});
   } catch (error) {
     console.error("Lilamaya Editor Error:", error);
     alert(error.message);

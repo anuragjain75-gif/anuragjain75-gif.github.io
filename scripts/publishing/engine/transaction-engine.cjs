@@ -17,7 +17,7 @@ function transaction(plan,remote,snapshot){
  for(const change of plan.manifest.exactChanges)if(change.action==='remove')delete files[change.path];
  const hashes=Object.fromEntries(Object.entries(files).sort().map(([p,b])=>[p,hash(b)]));if(!equal(hashes,plan.manifest.expectedPostInventory.fileHashes))throw new Error('Transaction would change unapproved files');
  const built=buildTree(Object.fromEntries(Object.entries(files).map(([p,b])=>[p,{bytes:b,mode:raw.modes[p]||'100644'}])));if(built.tree!==plan.manifest.expectedPostInventory.tree)throw new Error('Expected post-tree mismatch');
- const t={version:5,planId:plan.id,foundationId:plan.manifest.foundationId,parent:raw.parent,tree:built.tree};if(plan.manifest.desk){t.committer=clone(plan.manifest.committer);t.target=clone(plan.manifest.target);t.message='Publish '+plan.manifest.review.type+': '+plan.manifest.review.title;}t.operationId=operationId(t);const b=publicationCommit(t);t.commit=oid('commit',b);t.objects=Object.fromEntries(Object.entries(built.objects).filter(([id])=>!Object.hasOwn(remote.objects,id)));t.objects[t.commit]={type:'commit',data:b.toString('base64')};
+ const t={version:5,planId:plan.id,foundationId:plan.manifest.foundationId,parent:raw.parent,tree:built.tree};if(plan.manifest.desk){t.committer=clone(plan.manifest.committer);t.target=clone(plan.manifest.target);t.message=(plan.request.documentRequest.removal?'Remove ':'Publish ')+plan.manifest.review.type+': '+plan.manifest.review.title;}t.operationId=operationId(t);const b=publicationCommit(t);t.commit=oid('commit',b);t.objects=Object.fromEntries(Object.entries(built.objects).filter(([id])=>!Object.hasOwn(remote.objects,id)));t.objects[t.commit]={type:'commit',data:b.toString('base64')};
  t.expectedPage={url:plan.manifest.permalink,publicationHash:plan.manifest.identity.sourceHash,artifactHash:hash(canonical({commit:t.commit,url:plan.manifest.permalink,source:plan.manifest.identity.sourceHash,kind:'MOCK-RENDERED-ARTIFACT'}))};
  if(plan.manifest.desk){t.expectedLive=clone(plan.manifest.proof);delete t.expectedPage;}
  t.files=clone(plan.manifest.exactChanges);t.digest=sealTx(t).digest;verifyTx(t);return t;
@@ -26,14 +26,16 @@ function receiptValid(receipt,tx){return receipt&&receipt.operationId===tx.opera
 class SimulatedInterruption extends Error{}
 class Engine {
  constructor(root){this.journal=new Journal(root);}
- load(id){const j=this.journal.read(id);verifyTx(j.prepared.tx);let current=null;for(let i=0;i<j.records.length;i++){const e=j.records[i];if(i===0&&e.type!=='PREPARED')throw new Error('Invalid initial journal state');const allowed=['PREPARED','BEFORE_SEND_FAILURE','ATTEMPT_STARTED','REJECTED','ACCEPTED','UNKNOWN','DEPLOYMENT'];if(!allowed.includes(e.type))throw new Error('Unknown journal transition');
+ load(id){const j=this.journal.read(id);verifyTx(j.prepared.tx);let current=null;for(let i=0;i<j.records.length;i++){const e=j.records[i];if(i===0&&e.type!=='PREPARED')throw new Error('Invalid initial journal state');const allowed=['PREPARED','BEFORE_SEND_FAILURE','ATTEMPT_STARTED','REJECTED','ACCEPTED','UNKNOWN','DEPLOYMENT','REMOVAL_BACKUP','REMOVAL_FINALIZED'];if(!allowed.includes(e.type))throw new Error('Unknown journal transition');
    if(e.type==='PREPARED'){if(i!==0)throw new Error('Duplicate prepare transition');current=state('not-submitted');}
-   else if(e.type==='ATTEMPT_STARTED'){if(current.submission!=='not-submitted')throw new Error('Invalid attempt transition');current=state('unknown',{reason:'Attempt started; acknowledgement not recorded'});}
+   else if(e.type==='ATTEMPT_STARTED'){if(current.submission!=='not-submitted')throw new Error('Invalid attempt transition');current=state('unknown',{backup:current.backup,reason:'Attempt started; acknowledgement not recorded'});}
    else if(e.type==='BEFORE_SEND_FAILURE'){if(current.submission!=='not-submitted')throw new Error('Unsafe retry transition');current=state('not-submitted',e.data);}
    else if(e.type==='REJECTED'){if(current.submission==='accepted')throw new Error('Contradictory rejection');current=state('rejected',e.data);}
-   else if(e.type==='ACCEPTED'){if(current.submission==='rejected')throw new Error('Contradictory acceptance');current=current.submission==='accepted'?{...current,...e.data}:state('accepted',e.data);}
-   else if(e.type==='UNKNOWN'){if(!['unknown','not-submitted'].includes(current.submission))throw new Error('Invalid unknown transition');current=state('unknown',e.data);}
+   else if(e.type==='ACCEPTED'){if(current.submission==='rejected')throw new Error('Contradictory acceptance');current=current.submission==='accepted'?{...current,...e.data}:state('accepted',{backup:current.backup,...e.data});}
+   else if(e.type==='UNKNOWN'){if(!['unknown','not-submitted'].includes(current.submission))throw new Error('Invalid unknown transition');current=state('unknown',{backup:current.backup,...e.data});}
    else if(e.type==='DEPLOYMENT'){if(current.submission!=='accepted')throw new Error('Deployment before acceptance');current={...current,...e.data};}
+   else if(e.type==='REMOVAL_BACKUP'){if(current.submission!=='not-submitted'||!j.prepared.descriptor.plan.request.documentRequest.removal)throw Error('Invalid removal backup');current={...current,backup:e.data};}
+   else if(e.type==='REMOVAL_FINALIZED'){if(current.submission!=='accepted'||!current.backup)throw Error('Invalid removal finalization');current={...current,localResult:e.data};}
   }
   return {...j,tx:j.prepared.tx,descriptor:j.prepared.descriptor,current:{...current,operationId:id,commit:j.prepared.tx.commit}};
  }

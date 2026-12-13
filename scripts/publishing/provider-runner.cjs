@@ -1,6 +1,13 @@
 'use strict';
 const {locked}=require('./process-lock.cjs');
 const {verifyFoundation}=require('./engine/foundation-plan.cjs');
+function assertRemovalClear(engine,path,except){
+ const fs=require('node:fs');
+ for(const id of fs.readdirSync(engine.journal.root).filter(n=>/^[a-f0-9]{64}$/.test(n)&&n!==except)){
+  const op=engine.load(id),request=op.descriptor.plan.request.documentRequest;
+  if(request.removal&&(op.current.submission==='unknown'||request.selected===path&&op.current.submission==='accepted'&&!op.current.localResult))throw Error('A website removal needs reconciliation before continuing. Operation: '+id);
+ }
+}
 async function reconcile(engine,id,provider){
  const op=engine.load(id);if(op.current.submission==='rejected')return op.current;
  try{const head=await provider.head(),commit=await provider.contains(head,op.tx.commit);
@@ -14,6 +21,7 @@ async function reconcile(engine,id,provider){
 async function submit(engine,id,provider,revalidate,controlled){return locked(engine.journal.root,id,async()=>{
  const op=engine.load(id);if(op.current.submission==='accepted'||op.current.submission==='rejected')return op.current;
  if(op.current.submission==='unknown')return reconcile(engine,id,provider);
+ assertRemovalClear(engine,op.descriptor.plan.request.documentRequest.selected,id);
  if(!provider.writesEnabled&&!(controlled&&provider.controlledAvailable))return {...op.current,status:'PRODUCTION_WRITES_DISABLED',reason:'Production publication is disabled pending explicit authorization.'};
  if(controlled){
   if(!controlled.direct||!op.descriptor.directSource)throw Error('Publication permit is only valid for direct Publish');
@@ -31,4 +39,4 @@ async function submit(engine,id,provider,revalidate,controlled){return locked(en
 async function deployment(engine,id,provider){const op=engine.load(id);if(op.current.submission!=='accepted')return op.current;let evidence;try{evidence=await provider.deployment(op.tx);}catch{evidence={state:'unverified',message:'Deployment evidence could not be read.'};}
  const statuses={submitted:'GITHUB_ACCEPTED',deploying:'DEPLOYMENT_PENDING',live:'LIVE_VERIFIED',failed:'DEPLOYMENT_FAILED',cancelled:'DEPLOYMENT_CANCELLED',timed_out:'DEPLOYMENT_TIMED_OUT',superseded:'DEPLOYMENT_SUPERSEDED',unverified:'DEPLOYMENT_UNVERIFIED'};
  engine.journal.append(id,'DEPLOYMENT',{deployment:evidence.state,status:statuses[evidence.state]||'DEPLOYMENT_UNVERIFIED',...evidence});return engine.load(id).current;}
-module.exports={submit,reconcile,deployment};
+module.exports={submit,reconcile,deployment,assertRemovalClear};
