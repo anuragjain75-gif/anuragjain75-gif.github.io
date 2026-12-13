@@ -207,15 +207,20 @@ test('credential stays private and a dedicated provider verifies account and rep
       node_id:'fixture-repo', full_name:'synthetic/desk', default_branch:'main', permissions:{push:true},
     }};
   };
-  const provider = new GitHubProvider({...target, transport, credential:load, expectedIdentity});
+  const controlledOptions = {...target, transport, credential:load, expectedIdentity, controlled:true};
+  const provider = new GitHubProvider(controlledOptions);
   assert.equal(PRODUCTION_WRITES_ENABLED,true);
+  const directProvider = new GitHubProvider({...target, transport, credential:load});
+  assert.equal(directProvider.controlledAvailable, false);
+  assert.equal(directProvider.writesEnabled, true);
+  assert.equal(provider.controlledAvailable, true);
   assert.equal(provider.writesEnabled, false);
   assert.deepEqual(calls, []);
   await provider.verifyIdentity();
   assert.equal(calls.length, 2);
   await assert.rejects(provider.request('POST','/graphql',{}), /disabled/);
   assert.equal(calls.length, 2);
-  const wrong = new GitHubProvider({...target, transport, credential:load, expectedIdentity:{...expectedIdentity,userId:999}});
+  const wrong = new GitHubProvider({...controlledOptions, expectedIdentity:{...expectedIdentity,userId:999}});
   await assert.rejects(wrong.verifyIdentity(), /did not match/);
   fs.chmodSync(file,0o644);
   assert.throws(load,/Unsafe publication credential/);
