@@ -1,6 +1,7 @@
 'use strict';
 const {locked}=require('./process-lock.cjs');
 const {verifyFoundation}=require('./engine/foundation-plan.cjs');
+const {assertCaptureAvailable}=require('./capture-retirement.cjs');
 function assertRemovalClear(engine,path,except){
  const fs=require('node:fs');
  for(const id of fs.readdirSync(engine.journal.root).filter(n=>/^[a-f0-9]{64}$/.test(n)&&n!==except)){
@@ -21,6 +22,7 @@ async function reconcile(engine,id,provider){
 async function submit(engine,id,provider,revalidate,controlled){return locked(engine.journal.root,id,async()=>{
  const op=engine.load(id);if(op.current.submission==='accepted'||op.current.submission==='rejected')return op.current;
  if(op.current.submission==='unknown')return reconcile(engine,id,provider);
+ assertCaptureAvailable(engine.journal.root,id);
  assertRemovalClear(engine,op.descriptor.plan.request.documentRequest.selected,id);
  if(!provider.writesEnabled&&!(controlled&&provider.controlledAvailable))return {...op.current,status:'PRODUCTION_WRITES_DISABLED',reason:'Production publication is disabled pending explicit authorization.'};
  if(controlled){

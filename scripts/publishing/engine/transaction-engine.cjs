@@ -5,6 +5,7 @@ const {readRemote,buildTree,oid}=require('./mock-git.cjs');
 const {verifyFoundation}=require('./foundation-plan.cjs');
 const {MockRemote,operationId,publicationCommit,sealTx,verifyTx,ancestor}=require('./mock-remote.cjs');
 const {Journal}=require('./operation-journal.cjs');
+const {assertCaptureAvailable}=require('../capture-retirement.cjs');
 const clone=x=>JSON.parse(JSON.stringify(x));
 const equal=(a,b)=>canonical(a)===canonical(b);
 function state(submission,extra={}){return {submission,deployment:'not-observed',status:submission==='not-submitted'?'DEFINITELY_NOT_SUBMITTED':submission==='rejected'?'DEFINITELY_REJECTED':submission==='accepted'?'ACCEPTED_BY_MOCK_REMOTE':'OUTCOME_UNKNOWN',needsReview:submission==='unknown',...extra};}
@@ -43,7 +44,8 @@ class Engine {
   verifyFoundation(plan,{localRoot,remote});
   const bytes=snapshotBytes(plan,snapshot),tx=transaction(plan,remote,bytes);
   const descriptor={plan:clone(plan),localRoot,snapshot,approvedReviewHash:hash(canonical(plan.approvedReview)),identity:plan.manifest.identity,...(directSource?{directSource}:{})};
-  beforeJournalCreate?.();
+  assertCaptureAvailable(this.journal.root,tx.operationId);
+  beforeJournalCreate?.(tx.operationId);
   this.journal.create(tx,descriptor);
   return this.load(tx.operationId).current;
  }
@@ -51,6 +53,7 @@ class Engine {
   if(require('../github-provider.cjs').isProvider(remote))return require('../provider-runner.cjs').submit(this,id,remote,afterValidation,controlled);
   if(!(remote instanceof MockRemote))throw new Error('Only the offline MockRemote is supported');
   return this.journal.withOperation(id,async()=>{let op=this.load(id);if(op.current.submission==='accepted'||op.current.submission==='rejected')return op.current;if(op.current.submission==='unknown')throw new Error('Reconcile uncertain operation before any retry');
+   assertCaptureAvailable(this.journal.root,id);
    let observed;try{observed=remote.observe(id);}catch(error){this.journal.append(id,'BEFORE_SEND_FAILURE',{reason:error.message});return this.load(id).current;}
    // Another journal/process may already have submitted this same deterministic operation.
    // Recognize independent exact-result evidence before treating its advanced tip as a conflict.

@@ -7,12 +7,15 @@ const {GitHubProvider}=require('./github-provider.cjs'),{locked,recover}=require
 const {defaultStateRoot,privateRoot}=require('./private-scratch.cjs');
 const {AttemptPermit}=require('./attempt-permit.cjs');
 const {createWorkspace}=require('./workspace.cjs');
+const {sweep}=require('./capture-retirement.cjs');
 const random=()=>crypto.randomBytes(24).toString('hex');
 const fail=(message,statusCode=409)=>Object.assign(Error(message),{statusCode});
 function put(root,p,bytes){const dest=path.join(root,p);fs.mkdirSync(path.dirname(dest),{recursive:true,mode:0o700});fs.writeFileSync(dest,bytes,{mode:0o600,flag:'wx'});}
 function createPublisher({root,storage,catalog,deletion,owner,repo,branch='main',provider=new GitHubProvider({owner,repo,branch}),stateRoot=defaultStateRoot(),controlledAttempts=false}={}){
  let initialized=false,engine,permits,removals;const tickets=new Map(),sessions=new Map(),directRuns=new Set();
  const init=()=>{if(initialized)return;privateRoot(stateRoot);for(const p of ['journals','captures','snapshots','builds'])privateRoot(path.join(stateRoot,p));engine=new Engine(path.join(stateRoot,'journals'));if(controlledAttempts)permits=new AttemptPermit(stateRoot);initialized=true;};
+ function sweepCaptures(){try{sweep(root,engine.journal);}catch{process.emitWarning('Publication capture retirement deferred',{code:'PUBLISHING_RETIREMENT'});}}
+ async function retireCaptures(){try{await locked(engine.journal.root,'capture-retirement',sweepCaptures);}catch{/* Revisit under the next publishing lock. */}}
  function local(p){profiles.profile(p);return storage.readLocalFile(p);}
  function localAsset(p){let dir;try{const parent=path.posix.dirname(p);dir=storage.directory(parent==='.'?'':parent);const f=storage.snapshot(`${dir.path}/${path.posix.basename(p)}`);try{return {bytes:Buffer.from(f.bytes),revision:f.sha};}finally{f.close();}}finally{dir?.close();}}
  function sourceValid(t){const current=local(t.path);if(current.sha!==t.revision)throw fail('The saved manuscript revision changed. Reload the saved version before publishing.');for(const [p,s]of Object.entries(t.sources||{})){const f=localAsset(p);if(f.revision!==s.revision||hash(f.bytes)!==s.hash)throw fail('A reviewed dependency changed: '+p);}return current;}
@@ -27,6 +30,7 @@ function createPublisher({root,storage,catalog,deletion,owner,repo,branch='main'
  async function prepare(t){
   init();if(t.busy)throw fail('Publication preparation is already running');t.busy=true;t.status='validating';t.message='Validating saved revision and remote foundation…';
   try{return await locked(engine.journal.root,'prepare',async()=>{
+   sweepCaptures();
    const identityPin=controlledAttempts&&provider.controlledAvailable?await provider.verifyIdentity():null;
    const current=sourceValid(t),remote=await provider.snapshot(),raw=readRemote(remote);require('./foundation-lock.cjs').verifyFoundationFiles(raw.files);
    // A prior uncertain transaction must be reconciled before any new publication.
@@ -71,7 +75,7 @@ function createPublisher({root,storage,catalog,deletion,owner,repo,branch='main'
  }
  async function submit(t){
   sourceValid(t);if(canonical(t.plan.manifest.target)!==canonical({owner:provider.owner,repo:provider.repo,branch:provider.branch}))throw fail('Publication target changed after validation');t.confirm=null;t.busy=true;t.status='submitting';t.message='Submitting the saved version…';
-  try{const state=await engine.submit(t.operation,{remote:provider,afterValidation:()=>sourceValid(t),controlled:controlledAttempts?{direct:t.direct,permits}:null});apply(t,state);return t;}finally{t.busy=false;}
+  try{const state=await engine.submit(t.operation,{remote:provider,afterValidation:()=>sourceValid(t),controlled:controlledAttempts?{direct:t.direct,permits}:null});apply(t,state);return t;}finally{t.busy=false;await retireCaptures();}
  }
  async function prepareDirect(path,sha){
   if(!controlledAttempts||!provider.controlledAvailable)throw fail('Controlled publication is not configured',403);
@@ -123,7 +127,18 @@ function createPublisher({root,storage,catalog,deletion,owner,repo,branch='main'
   return t;
  }
  function apply(t,state){t.engineState=state;t.status=state.status==='PRODUCTION_WRITES_DISABLED'?'writes-disabled':state.submission==='unknown'?'unknown':state.submission==='rejected'?'rejected':state.status==='LIVE_VERIFIED'?'live':state.submission==='accepted'?(state.state||'submitted'):(t.direct?'failed':'ready');t.message=state.message||state.reason||state.status;if(state.liveURL)t.liveURL=state.liveURL;t.commit=state.commit;}
- async function status(t){if(t.operation&&!t.busy){const op=engine.load(t.operation);if(op.current.submission==='accepted'&&!['live','failed','cancelled','timed_out','superseded'].includes(t.status)){const state=await engine.pollDeployment(t.operation,{remote:provider});apply(t,state);}}return t;}
+ async function status(t){
+  if(t.operation&&!t.busy){
+   const op=engine.load(t.operation);
+   if(op.current.submission==='accepted'&&!['live','failed','cancelled','timed_out','superseded'].includes(t.status)){
+    await locked(engine.journal.root,'deployment-status',async()=>{
+     apply(t,await engine.pollDeployment(t.operation,{remote:provider}));
+    });
+   }
+   if(['live','failed'].includes(t.status))await retireCaptures();
+  }
+  return t;
+ }
  function publicState(t){return {ticket:t.ticket,path:t.path,revision:t.revision,status:t.status,message:t.message,title:t.title,type:t.type,commit:t.commit,operation:t.operation,liveURL:t.status==='live'?t.liveURL:null,productionWritesEnabled:provider.writesEnabled};}
  function tokenSession(req){const id=(req.headers.cookie||'').match(/(?:^|; )lilamaya_publish=([a-f0-9]{48})(?:;|$)/)?.[1],s=sessions.get(id);if(!s||s.expires<Date.now())throw fail('Publication session expired; open a fresh review',403);return s;}
  function host(req){if(!['127.0.0.1:1314','localhost:1314'].includes(req.headers.host))throw fail('Invalid publication Host',403);}
@@ -172,7 +187,7 @@ function createPublisher({root,storage,catalog,deletion,owner,repo,branch='main'
   }catch(error){json(res,error.statusCode||409,{error:error.message});}
   return true;
  }
- function removal(){init();return removals||=require('./removal-service.cjs').createRemovalService({engine,provider,stateRoot,storage,deletion,put,controlledAttempts});}
+ function removal(){init();return removals||=require('./removal-service.cjs').createRemovalService({engine,provider,stateRoot,storage,deletion,put,controlledAttempts,sweepCaptures,retireCaptures});}
  return {handle,prepare,prepareDirect,confirm,status,createTicket,publicState,provider,removal};
 }
 module.exports={createPublisher};

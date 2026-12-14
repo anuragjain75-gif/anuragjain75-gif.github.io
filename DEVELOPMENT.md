@@ -39,3 +39,36 @@ also changes pinned website inputs, keep publishing paused until the approved
 remote bytes and the local lock match. Verify the release checksums again before
 starting the updated Desk. Deploy the publisher files as one checkout so all
 running publisher processes use the same workspace and locking protocol.
+
+## Publication capture retirement
+
+The Desk retires eligible new captures under the publisher lock after an
+accepted commit reaches a verified live or failed deployment record, or after
+a definitive rejection before any submission handoff. Prepared operations,
+uncertain submissions, pending deployments, and unfinished removal
+finalization retain their captures. Review cancellation alone leaves the
+capture in place.
+
+Retirement uses local Git objects. If the parent or an accepted commit has
+not reached the local object store, the capture stays intact. After a normal
+Git fetch, a subsequent publication action can retry retirement. The Desk
+pins the exact objects under `refs/lilamaya/capture-evidence/`, verifies the
+Git-backed bytes, and stores all remaining capture bytes in private retirement
+evidence. Preserve those refs and the private `capture-retirement/` directory
+alongside the journals and snapshots in backups.
+
+A durable pending record precedes deletion. Its move to `completed/` follows
+removal and synchronization of the capture directory. Interrupted retirement
+resumes from the pending record. A pending or completed record prevents that
+operation from using its capture for another submission. A dead retirement
+lock can be reclaimed on a later publishing action or an approved operator
+retry. An interrupted submission still requires explicit reconciliation.
+
+Historical captures require separate operator approval. With the Desk
+stopped, run `node scripts/publishing/retire-captures.cjs --dry-run` from the
+maintenance checkout. Review each eligible operation and its evidence.
+After separate approval, apply only that operation with
+`node scripts/publishing/retire-captures.cjs --apply OPERATION_ID APPROVAL_HASH`.
+The approval binds the inspected capture and journal state. Keep the same
+approval to resume an interrupted operator retirement. A changed dry run
+requires a new approval. The command uses local Git and publishing state.

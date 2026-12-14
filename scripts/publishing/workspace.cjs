@@ -95,11 +95,14 @@ function createWorkspace(parent, kind) {
   return {
     root: path.join(parent, name),
     fd,
-    handoff() {
+    handoff(operation) {
       // The journal can become durable even if its caller never receives a result.
       keep = true;
       const marker = fs.openSync(at(fd, retained), 'wx', 0o600);
-      try { fs.fsyncSync(marker); } finally { fs.closeSync(marker); }
+      try {
+        if (operation !== undefined) fs.writeFileSync(marker, 'retirement-v1 ' + operation + '\n');
+        fs.fsyncSync(marker);
+      } finally { fs.closeSync(marker); }
       fs.fsyncSync(fd);
       fs.fsyncSync(parentFd);
     },
@@ -141,4 +144,62 @@ function reclaimWorkspaces(state) {
   }
 }
 
-module.exports = {createWorkspace, reclaimWorkspaces, lease};
+function withCapture(parent, name, exclusive, action) {
+  if (!/^(?:capture|removal)-[A-Za-z0-9-]+$/.test(name)) throw Error('Unsafe capture name');
+  const parentFd = openParent(parent);
+  let fd;
+  try {
+    try { fd = fs.openSync(at(parentFd, name), directory); } catch (error) {
+      if (error.code !== 'ENOENT') throw error;
+      return action(null, () => fs.fsyncSync(parentFd));
+    }
+    const st = fs.fstatSync(fd);
+    if (st.dev !== fs.fstatSync(parentFd).dev || st.uid !== process.getuid() || st.mode & 0o077) {
+      throw Error('Capture is not a private workspace');
+    }
+    if (exclusive && !lease(fd)) throw Error('Capture has a live directory lease');
+    return action({
+      identity: [st.dev, st.ino],
+      scan(visitor) {
+        let allocated = 0;
+        function walk(dir, prefix) {
+          const info = fs.fstatSync(dir);
+          if (info.dev !== st.dev || info.uid !== st.uid) throw Error('Foreign capture directory');
+          allocated += info.blocks * 512;
+          for (const entry of fs.readdirSync(at(dir), {withFileTypes: true})) {
+            const rel = prefix + entry.name;
+            if (entry.isDirectory()) {
+              const sub = fs.openSync(at(dir, entry.name), directory);
+              try { walk(sub, rel + '/'); } finally { fs.closeSync(sub); }
+            } else {
+              if (!entry.isFile()) throw Error('Unsupported capture entry');
+              const file = fs.openSync(at(dir, entry.name), fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK);
+              try {
+                const prev = fs.fstatSync(file);
+                if (!prev.isFile() || prev.uid !== st.uid || prev.dev !== st.dev || prev.nlink !== 1 ||
+                    prev.size > 20 * 1024 * 1024) throw Error('Unsupported capture file');
+                const bytes = fs.readFileSync(file), after = fs.fstatSync(file);
+                if (after.mtimeMs !== prev.mtimeMs || after.ctimeMs !== prev.ctimeMs || bytes.length !== prev.size) {
+                  throw Error('Capture changed during inspection');
+                }
+                allocated += prev.blocks * 512;
+                visitor(rel, bytes);
+              } finally { fs.closeSync(file); }
+            }
+          }
+        }
+        walk(fd, '');
+        return allocated;
+      },
+      remove() {
+        if (!exclusive) throw Error('Capture retirement requires a directory lease');
+        remove(parentFd, name, fd, st.dev);
+      }
+    }, () => fs.fsyncSync(parentFd));
+  } finally {
+    if (fd !== undefined) fs.closeSync(fd);
+    fs.closeSync(parentFd);
+  }
+}
+
+module.exports = {createWorkspace, reclaimWorkspaces, lease, withCapture};

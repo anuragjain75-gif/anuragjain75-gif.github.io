@@ -21,7 +21,7 @@ function inventorySourceHash(identity,selected){
  return JSON.parse(identity).files.find(file=>file.path===path.posix.basename(selected))?.sha256;
 }
 
-function createRemovalService({engine,provider,stateRoot,storage,deletion,put,controlledAttempts}){
+function createRemovalService({engine,provider,stateRoot,storage,deletion,put,controlledAttempts,sweepCaptures,retireCaptures}){
  const reviews=new Map(),root=engine.journal.root;
  const expired=r=>!r||r.expires<=Date.now();
  const requestFor=(review)=>({token:review.token,path:review.path,sha:review.revision,confirmation:'DELETE'});
@@ -53,6 +53,7 @@ function createRemovalService({engine,provider,stateRoot,storage,deletion,put,co
    if(!published||input.parent!==raw.parent)throw Error('The website changed. Open a new review.');
    if(controlledAttempts||!provider.writesEnabled)throw Error('Website removal requires the standard Writing Desk publishing configuration.');
    await locked(root,'prepare-removal',async()=>{
+    sweepCaptures?.();
     const workspace=createWorkspace(path.join(stateRoot,'captures'),'removal'),copy=workspace.root;
     try{
      put(copy,selected,Buffer.from(current.content));
@@ -99,6 +100,7 @@ function createRemovalService({engine,provider,stateRoot,storage,deletion,put,co
    return status(r.operation,r.path);
   }catch(error){
    const state=engine.load(r.operation).current;
+   await retireCaptures?.();
    if(['accepted','unknown'].includes(state.submission))return response(r.operation,r.path,state,'The operation needs reconciliation. Your recovery copy is retained.');
    throw error;
   }
@@ -143,6 +145,7 @@ function createRemovalService({engine,provider,stateRoot,storage,deletion,put,co
     if(!['live','failed','cancelled','timed_out','superseded'].includes(state.state))await engine.pollDeployment(id,{remote:provider});
    });
   }catch(error){note='Removal status needs reconciliation. '+error.message;}
+  finally{await retireCaptures?.();}
   return response(id,selected,engine.load(id).current,note);
  }
  return {prepare,confirm,status};

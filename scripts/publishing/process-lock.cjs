@@ -1,7 +1,7 @@
 'use strict';
 const fs=require('fs'),path=require('path'),crypto=require('crypto');
 const {lease,reclaimWorkspaces}=require('./workspace.cjs');
-const preparation=new Set(['prepare','prepare-removal']);
+const nonSubmitting=new Set(['prepare','prepare-removal','deployment-status','capture-retirement']);
 const busy=()=>Error('Another publisher or interrupted operation owns the publication lock. Inspect/recover it before retrying.');
 
 function identity(pid=process.pid){
@@ -21,14 +21,14 @@ function guard(root){
   return fd;
  }catch(error){fs.closeSync(fd);throw error;}
 }
-function clearStale(dir,preparationOnly){
+function clearStale(dir,nonSubmittingOnly){
  const stat=fs.lstatSync(dir,{throwIfNoEntry:false});
  if(!stat)return;
  const file=path.join(dir,'owner.json');
  if(!stat.isDirectory()||!fs.lstatSync(file).isFile())throw Error('Invalid publisher lock; manual inspection required');
  const owner=JSON.parse(fs.readFileSync(file));
  if(!Number.isInteger(owner.pid)||owner.pid<1||typeof owner.boot!=='string'||typeof owner.start!=='string')throw Error('Invalid lock identity; manual inspection required');
- if(preparationOnly&&!preparation.has(owner.operation))throw busy();
+ if(nonSubmittingOnly&&!nonSubmitting.has(owner.operation))throw busy();
  const current=identity(owner.pid);
  if(current&&current.boot===owner.boot&&current.start===owner.start)throw Error('The publisher process is still active');
  if(fs.readdirSync(dir).join()!=='owner.json')throw Error('Unexpected publisher recovery files');
@@ -40,8 +40,8 @@ async function locked(root,operation,action){
  try{
   const owner={...identity(),operation,nonce:crypto.randomBytes(16).toString('hex')};
   if(!owner.start)throw Error('Publisher owner identity unavailable');
-  // Preparation has no provider write handoff. Interrupted submissions still need explicit recovery.
-  if(preparation.has(operation))clearStale(dir,true);
+  // These activities cannot hand off a provider write. Interrupted submissions still need explicit recovery.
+  if(nonSubmitting.has(operation))clearStale(dir,true);
   try{fs.mkdirSync(dir,{mode:0o700});}catch{throw busy();}
   const file=path.join(dir,'owner.json');
   const ownerFd=fs.openSync(file,'wx',0o600);
@@ -49,7 +49,7 @@ async function locked(root,operation,action){
   const dirFd=fs.openSync(dir,'r');
   try{fs.fsyncSync(dirFd);}finally{fs.closeSync(dirFd);}
   try{
-   if(path.basename(root)==='journals')reclaimWorkspaces(path.dirname(root));
+   if(path.basename(root)==='journals'&&operation!=='capture-retirement')reclaimWorkspaces(path.dirname(root));
    return await action();
   }finally{
    const current=JSON.parse(fs.readFileSync(file));
