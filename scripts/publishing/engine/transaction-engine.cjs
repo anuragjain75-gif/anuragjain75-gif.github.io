@@ -39,7 +39,14 @@ class Engine {
   }
   return {...j,tx:j.prepared.tx,descriptor:j.prepared.descriptor,current:{...current,operationId:id,commit:j.prepared.tx.commit}};
  }
- prepare({plan,localRoot,remote,snapshot,directSource}){verifyFoundation(plan,{localRoot,remote});const bytes=snapshotBytes(plan,snapshot),tx=transaction(plan,remote,bytes);this.journal.create(tx,{plan:clone(plan),localRoot,snapshot,approvedReviewHash:hash(canonical(plan.approvedReview)),identity:plan.manifest.identity,...(directSource?{directSource}:{})});return this.load(tx.operationId).current;}
+ prepare({plan,localRoot,remote,snapshot,directSource,beforeJournalCreate}){
+  verifyFoundation(plan,{localRoot,remote});
+  const bytes=snapshotBytes(plan,snapshot),tx=transaction(plan,remote,bytes);
+  const descriptor={plan:clone(plan),localRoot,snapshot,approvedReviewHash:hash(canonical(plan.approvedReview)),identity:plan.manifest.identity,...(directSource?{directSource}:{})};
+  beforeJournalCreate?.();
+  this.journal.create(tx,descriptor);
+  return this.load(tx.operationId).current;
+ }
  async submit(id,{remote,fault='none',afterValidation=null,controlled=null}={}){
   if(require('../github-provider.cjs').isProvider(remote))return require('../provider-runner.cjs').submit(this,id,remote,afterValidation,controlled);
   if(!(remote instanceof MockRemote))throw new Error('Only the offline MockRemote is supported');

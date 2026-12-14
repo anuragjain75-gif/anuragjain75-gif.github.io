@@ -48,8 +48,7 @@ function links(html,url,origin){
 }
 
 function rendered(files,work){
- const build=foundation.buildSite(files,work);
- try{return output(build.out);}finally{fs.rmSync(build.root,{recursive:true,force:true});}
+ return foundation.withBuildSite(files,work,output);
 }
 
 function documentResources(text,selected){

@@ -6,6 +6,7 @@ const {readRemote}=require('./engine/mock-git.cjs'),{Engine}=require('./engine/t
 const {GitHubProvider}=require('./github-provider.cjs'),{locked,recover}=require('./process-lock.cjs');
 const {defaultStateRoot,privateRoot}=require('./private-scratch.cjs');
 const {AttemptPermit}=require('./attempt-permit.cjs');
+const {createWorkspace}=require('./workspace.cjs');
 const random=()=>crypto.randomBytes(24).toString('hex');
 const fail=(message,statusCode=409)=>Object.assign(Error(message),{statusCode});
 function put(root,p,bytes){const dest=path.join(root,p);fs.mkdirSync(path.dirname(dest),{recursive:true,mode:0o700});fs.writeFileSync(dest,bytes,{mode:0o600,flag:'wx'});}
@@ -30,34 +31,37 @@ function createPublisher({root,storage,catalog,deletion,owner,repo,branch='main'
    const current=sourceValid(t),remote=await provider.snapshot(),raw=readRemote(remote);require('./foundation-lock.cjs').verifyFoundationFiles(raw.files);
    // A prior uncertain transaction must be reconciled before any new publication.
    for(const name of fs.readdirSync(engine.journal.root).filter(n=>/^[a-f0-9]{64}$/.test(n))){const op=engine.load(name);if(op.current.submission==='unknown')throw fail('An interrupted publication needs reconciliation before a new publication. Operation: '+name);}
-   const capture=fs.mkdtempSync(path.join(stateRoot,'captures/capture-'));t.capture=capture;t.sources={};
-   for(const [p,bytes]of Object.entries(raw.files))if(p==='hugo.toml'||['content/','assets/','layouts/','scripts/','static/','data/'].some(prefix=>p.startsWith(prefix)))put(capture,p,bytes);
-   const selected=path.join(capture,t.path);fs.mkdirSync(path.dirname(selected),{recursive:true});fs.writeFileSync(selected,current.content,{mode:0o600});put(capture,'PUBLICATION-CAPTURE.json',Buffer.from('{"publicationCapture":true}\n'));
-   const p=profiles.profile(t.path),parsed=profiles.parse(Buffer.from(current.content),p),heroDir=path.posix.dirname(t.path);
-   if(p.bundle&&parsed.data.hero===undefined&&['essays','paintings'].includes(p.type)){
-    const dir=storage.directory(heroDir);try{for(const name of fs.readdirSync(dir.path).filter(n=>/^hero\./i.test(n))){const rel=heroDir+'/'+name,f=localAsset(rel);fs.writeFileSync(path.join(capture,rel),f.bytes);t.sources[rel]={revision:f.revision,hash:hash(f.bytes)};}}finally{dir.close();}
-   }
-   let deps=profiles.dependencies(capture,t.path,p,parsed.body,parsed.data);const social=profiles.THEMES[p.type]?`static/images/social/${p.type}/${p.slug}.png`:null;
-   for(const rel of deps.filter(n=>n!==social)){
-    let f;try{f=localAsset(rel);}catch(error){if(error.code!=='ENOENT')throw fail('Unsafe or unreadable required image: '+rel);if(!raw.files[rel])throw fail('Required local image is missing: '+rel);}
-    if(f){const own=rel.startsWith(heroDir+'/')||p.type==='fragments'&&rel.startsWith('static/images/fragments/'+p.slug+'/');if(raw.files[rel]&&!own&&hash(raw.files[rel])!==hash(f.bytes))throw fail('Shared asset differs from remote main: '+rel);fs.mkdirSync(path.dirname(path.join(capture,rel)),{recursive:true});fs.writeFileSync(path.join(capture,rel),f.bytes);t.sources[rel]={revision:f.revision,hash:hash(f.bytes)};}
-   }
-   const companions=[];
-   if(social){
-    const spec={type:p.type,selected:t.path,title:parsed.data.title,artist:parsed.data.artist,year:parsed.data.year,date:parsed.data.date,body:parsed.body,output:social,hero:deps.find(n=>n!==social&&!parsed.body.includes(n.split('/').pop())&&(n.includes('/hero.')||n.endsWith(parsed.data.hero||'\0')))};
-    if(parsed.data.hero===false)spec.hero=null;else if(typeof parsed.data.hero==='string')spec.hero=profiles.assetPath(t.path,parsed.data.hero);
-    const input=path.join(capture,'card-input.json');fs.writeFileSync(input,JSON.stringify(spec),{mode:0o600});
-    try{cp.execFileSync(path.join(root,'.venv/bin/python3'),[path.join(__dirname,'render-card.py'),capture,input],{env:{PATH:'/usr/bin:/bin',HOME:capture,LANG:'C.UTF-8',PYTHONDONTWRITEBYTECODE:'1'},stdio:['ignore','pipe','pipe'],timeout:30000,maxBuffer:16384});}catch{throw fail('The selected social card could not be prepared privately; no manuscript or original image was changed.');}
-    if(['essays','paintings'].includes(p.type)){const companion=`data/lilamaya_social_cards/${p.type}/${p.slug}.json`;const bytes=Buffer.from(JSON.stringify({cardHash:hash(fs.readFileSync(path.join(capture,social)))})+'\n');fs.mkdirSync(path.dirname(path.join(capture,companion)),{recursive:true});fs.writeFileSync(path.join(capture,companion),bytes);companions.push(companion);}
-   }
-   const expectedAssets=Object.fromEntries(deps.map(n=>{const bytes=read(capture,n);core.internals.imageCheck(bytes,n);return [n,hash(bytes)];}));
-   const record=foundation.classify(raw).ledger.documents.find(d=>d.path===t.path);
-   const identity=record?.id||'urn:lilamaya:entry:'+crypto.randomUUID();
-   const request={desk:true,selected:t.path,expectedRemoteParent:raw.parent,expectedSourceHash:hash(current.content),expectedAssets,overwriteApprovals:Object.fromEntries(deps.filter(n=>raw.files[n]).map(n=>[n,hash(raw.files[n])])),identity,companions,work:path.join(stateRoot,'builds'),target:{owner:provider.owner,repo:provider.repo,branch:provider.branch},committer:{...await provider.actor(),time:Math.floor(Date.now()/1000)}};
-   let plan;try{plan=foundation.prepare({localRoot:capture,remote,documentRequest:request});}catch(error){if(error.message==='No publication changes'){t.status='no-changes';t.message='The saved version has no publication changes. No commit was created.';return t;}throw error;}
-   const snapshot=path.join(stateRoot,'snapshots',plan.id);fs.mkdirSync(snapshot,{mode:0o700});for(const f of plan.payload)put(snapshot,f.path,Buffer.from(f.bytes,'base64'));
-   plan.approvedReview=JSON.parse(JSON.stringify(plan.review));
-   const operation=engine.prepare({plan,localRoot:capture,remote,snapshot,directSource:t.direct&&controlledAttempts?{revision:t.revision,assets:t.sources,...(identityPin?{identity:identityPin}:{})}:null});t.operation=operation.operationId;t.plan=plan;if(t.direct)return t;t.confirm=random();t.confirmExpires=Date.now()+5*60*1000;t.status='awaiting-confirmation';t.message=provider.writesEnabled?'Review the exact saved source, assets, publication metadata and remote parent.':'Review is ready. Production writes are disabled pending live-test authorization.';return t;
+   const workspace=createWorkspace(path.join(stateRoot,'captures'),'capture'),capture=workspace.root;
+   try{
+    t.sources={};
+    for(const [p,bytes]of Object.entries(raw.files))if(p==='hugo.toml'||['content/','assets/','layouts/','scripts/','static/','data/'].some(prefix=>p.startsWith(prefix)))put(capture,p,bytes);
+    const selected=path.join(capture,t.path);fs.mkdirSync(path.dirname(selected),{recursive:true});fs.writeFileSync(selected,current.content,{mode:0o600});put(capture,'PUBLICATION-CAPTURE.json',Buffer.from('{"publicationCapture":true}\n'));
+    const p=profiles.profile(t.path),parsed=profiles.parse(Buffer.from(current.content),p),heroDir=path.posix.dirname(t.path);
+    if(p.bundle&&parsed.data.hero===undefined&&['essays','paintings'].includes(p.type)){
+     const dir=storage.directory(heroDir);try{for(const name of fs.readdirSync(dir.path).filter(n=>/^hero\./i.test(n))){const rel=heroDir+'/'+name,f=localAsset(rel);fs.writeFileSync(path.join(capture,rel),f.bytes);t.sources[rel]={revision:f.revision,hash:hash(f.bytes)};}}finally{dir.close();}
+    }
+    let deps=profiles.dependencies(capture,t.path,p,parsed.body,parsed.data);const social=profiles.THEMES[p.type]?`static/images/social/${p.type}/${p.slug}.png`:null;
+    for(const rel of deps.filter(n=>n!==social)){
+     let f;try{f=localAsset(rel);}catch(error){if(error.code!=='ENOENT')throw fail('Unsafe or unreadable required image: '+rel);if(!raw.files[rel])throw fail('Required local image is missing: '+rel);}
+     if(f){const own=rel.startsWith(heroDir+'/')||p.type==='fragments'&&rel.startsWith('static/images/fragments/'+p.slug+'/');if(raw.files[rel]&&!own&&hash(raw.files[rel])!==hash(f.bytes))throw fail('Shared asset differs from remote main: '+rel);fs.mkdirSync(path.dirname(path.join(capture,rel)),{recursive:true});fs.writeFileSync(path.join(capture,rel),f.bytes);t.sources[rel]={revision:f.revision,hash:hash(f.bytes)};}
+    }
+    const companions=[];
+    if(social){
+     const spec={type:p.type,selected:t.path,title:parsed.data.title,artist:parsed.data.artist,year:parsed.data.year,date:parsed.data.date,body:parsed.body,output:social,hero:deps.find(n=>n!==social&&!parsed.body.includes(n.split('/').pop())&&(n.includes('/hero.')||n.endsWith(parsed.data.hero||'\0')))};
+     if(parsed.data.hero===false)spec.hero=null;else if(typeof parsed.data.hero==='string')spec.hero=profiles.assetPath(t.path,parsed.data.hero);
+     const input=path.join(capture,'card-input.json');fs.writeFileSync(input,JSON.stringify(spec),{mode:0o600});
+     try{cp.execFileSync(path.join(root,'.venv/bin/python3'),[path.join(__dirname,'render-card.py'),capture,input],{env:{PATH:'/usr/bin:/bin',HOME:capture,LANG:'C.UTF-8',PYTHONDONTWRITEBYTECODE:'1'},stdio:['ignore','pipe','pipe',workspace.fd],timeout:30000,maxBuffer:16384});}catch{throw fail('The selected social card could not be prepared privately; no manuscript or original image was changed.');}
+     if(['essays','paintings'].includes(p.type)){const companion=`data/lilamaya_social_cards/${p.type}/${p.slug}.json`;const bytes=Buffer.from(JSON.stringify({cardHash:hash(fs.readFileSync(path.join(capture,social)))})+'\n');fs.mkdirSync(path.dirname(path.join(capture,companion)),{recursive:true});fs.writeFileSync(path.join(capture,companion),bytes);companions.push(companion);}
+    }
+    const expectedAssets=Object.fromEntries(deps.map(n=>{const bytes=read(capture,n);core.internals.imageCheck(bytes,n);return [n,hash(bytes)];}));
+    const record=foundation.classify(raw).ledger.documents.find(d=>d.path===t.path);
+    const identity=record?.id||'urn:lilamaya:entry:'+crypto.randomUUID();
+    const request={desk:true,selected:t.path,expectedRemoteParent:raw.parent,expectedSourceHash:hash(current.content),expectedAssets,overwriteApprovals:Object.fromEntries(deps.filter(n=>raw.files[n]).map(n=>[n,hash(raw.files[n])])),identity,companions,work:path.join(stateRoot,'builds'),target:{owner:provider.owner,repo:provider.repo,branch:provider.branch},committer:{...await provider.actor(),time:Math.floor(Date.now()/1000)}};
+    let plan;try{plan=foundation.prepare({localRoot:capture,remote,documentRequest:request});}catch(error){if(error.message==='No publication changes'){t.status='no-changes';t.message='The saved version has no publication changes. No commit was created.';return t;}throw error;}
+    const snapshot=path.join(stateRoot,'snapshots',plan.id);fs.mkdirSync(snapshot,{mode:0o700});for(const f of plan.payload)put(snapshot,f.path,Buffer.from(f.bytes,'base64'));
+    plan.approvedReview=JSON.parse(JSON.stringify(plan.review));
+    const operation=engine.prepare({plan,localRoot:capture,remote,snapshot,beforeJournalCreate:workspace.handoff,directSource:t.direct&&controlledAttempts?{revision:t.revision,assets:t.sources,...(identityPin?{identity:identityPin}:{})}:null});t.operation=operation.operationId;t.plan=plan;if(t.direct)return t;t.confirm=random();t.confirmExpires=Date.now()+5*60*1000;t.status='awaiting-confirmation';t.message=provider.writesEnabled?'Review the exact saved source, assets, publication metadata and remote parent.':'Review is ready. Production writes are disabled pending live-test authorization.';return t;
+   }finally{workspace.close();}
   });}catch(error){t.status='failed';t.message=error.message;throw error;}finally{t.busy=false;}
  }
  async function confirm(t,token){
@@ -89,7 +93,7 @@ function createPublisher({root,storage,catalog,deletion,owner,repo,branch='main'
    if(t.status==='unknown'){
     t.busy=true;
     recover(engine.journal.root);
-    apply(t,await engine.reconcile(t.operation,{remote:provider}));
+    apply(t,await locked(engine.journal.root,t.operation,()=>engine.reconcile(t.operation,{remote:provider})));
    }else if(!t.operation){
     const permit=permits?.read();
     if(permit){
@@ -162,7 +166,7 @@ function createPublisher({root,storage,catalog,deletion,owner,repo,branch='main'
    if(url.pathname==='/publishing/prepare')await prepare(t);
    else if(url.pathname==='/publishing/confirm')await confirm(t,input.confirmation);
    else if(url.pathname==='/publishing/cancel'){if(t.busy)throw fail('An operation is in progress');t.status='cancelled';t.confirm=null;t.message='Publication cancelled. The local manuscript is unchanged.';}
-   else if(url.pathname==='/publishing/recover'){init();recover(engine.journal.root);if(!t.operation&&input.operation)t.operation=input.operation;const op=engine.load(t.operation);if(op.descriptor.plan.manifest.review.path!==t.path||op.descriptor.plan.request.documentRequest.removal)throw fail('Recovery operation belongs to another review');const state=await engine.reconcile(t.operation,{remote:provider});apply(t,state);}
+   else if(url.pathname==='/publishing/recover'){init();recover(engine.journal.root);if(!t.operation&&input.operation)t.operation=input.operation;const op=engine.load(t.operation);if(op.descriptor.plan.manifest.review.path!==t.path||op.descriptor.plan.request.documentRequest.removal)throw fail('Recovery operation belongs to another review');const state=await locked(engine.journal.root,t.operation,()=>engine.reconcile(t.operation,{remote:provider}));apply(t,state);}
    else throw fail('Unknown publication operation',404);
    json(res,200,{...publicState(t),review:t.plan?.review,confirmation:t.confirm,confirmationExpires:t.confirmExpires});
   }catch(error){json(res,error.statusCode||409,{error:error.message});}

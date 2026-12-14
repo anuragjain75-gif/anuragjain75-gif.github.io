@@ -5,6 +5,7 @@ const core=require('./engine/editor-publish.cjs'),{hash,internals:{canonical,rea
 const {readRemote,buildTree,oid}=require('./engine/mock-git.cjs');
 const {catalog}=require('./engine/hugo-authority.cjs');
 const profiles=require('./profiles.cjs');
+const {createWorkspace}=require('./workspace.cjs');
 const LEDGER='publication-ledger.json';
 const clone=x=>JSON.parse(JSON.stringify(x));
 function fail(m){throw Error(m);}
@@ -17,36 +18,40 @@ function ledgerFor(raw){
  return ledger;
 }
 function classify(raw){const c=catalog({},context(raw.files));return {catalog:c,ledger:ledgerFor(raw)};}
-function buildSite(files,work){
- const root=fs.mkdtempSync(path.join(work,'hugo-')),site=path.join(root,'site'),out=path.join(root,'public');fs.mkdirSync(site,{mode:0o700});
- for(const [p,b]of Object.entries(files))if(p==='hugo.toml'||['content/','layouts/','assets/','static/','data/'].some(prefix=>p.startsWith(prefix))){safePathForSite(p);const dest=path.join(site,p);fs.mkdirSync(path.dirname(dest),{recursive:true});fs.writeFileSync(dest,b,{flag:'wx'});}
- const env={PATH:'/usr/bin:/bin',HOME:root,LANG:'C.UTF-8',TZ:'UTC',HUGO_SECURITY_HTTP_URLS:'none',HUGO_SECURITY_HTTP_METHODS:'none',HUGO_SECURITY_FUNCS_GETENV:'^HUGO_',HUGO_SECURITY_EXEC_ALLOW:'^$'};
- let log;try{log=cp.execFileSync('/usr/bin/hugo',['--source',site,'--destination',out,'--cacheDir',path.join(root,'cache'),'--minify','--printPathWarnings'],{env,encoding:'utf8',timeout:60000,maxBuffer:4*1024*1024,stdio:['ignore','pipe','pipe']});}catch{fail('Candidate Hugo build failed; nothing submitted');}
- fs.writeFileSync(path.join(root,'build.log'),log);
- return {root,out};
+function withBuildSite(files,work,extract){
+ const workspace=createWorkspace(work,'hugo'),{root}=workspace;
+ try{
+  const site=path.join(root,'site'),out=path.join(root,'public');fs.mkdirSync(site,{mode:0o700});
+  for(const [p,b]of Object.entries(files))if(p==='hugo.toml'||['content/','layouts/','assets/','static/','data/'].some(prefix=>p.startsWith(prefix))){safePathForSite(p);const dest=path.join(site,p);fs.mkdirSync(path.dirname(dest),{recursive:true});fs.writeFileSync(dest,b,{flag:'wx'});}
+  const env={PATH:'/usr/bin:/bin',HOME:root,LANG:'C.UTF-8',TZ:'UTC',HUGO_SECURITY_HTTP_URLS:'none',HUGO_SECURITY_HTTP_METHODS:'none',HUGO_SECURITY_FUNCS_GETENV:'^HUGO_',HUGO_SECURITY_EXEC_ALLOW:'^$'};
+  let log;try{log=cp.execFileSync('/usr/bin/hugo',['--source',site,'--destination',out,'--cacheDir',path.join(root,'cache'),'--minify','--printPathWarnings'],{env,encoding:'utf8',timeout:60000,maxBuffer:4*1024*1024,stdio:['ignore','pipe','pipe',workspace.fd]});}catch{fail('Candidate Hugo build failed; nothing submitted');}
+  fs.writeFileSync(path.join(root,'build.log'),log);
+  return extract(out);
+ }finally{workspace.close();}
 }
 function build(files,selected,permalink,work){
- const {root,out}=buildSite(files,work);
- const page=path.join(out,decodeURIComponent(permalink).replace(/^\//,''),'index.html');if(!fs.existsSync(page))fail('Hugo did not render the selected page (check draft/publication dates)');
- const html=fs.readFileSync(page),siteOrigin=new URL(files['hugo.toml'].toString().match(/^baseURL\s*=\s*"([^"]+)"/m)?.[1]||'https://invalid.invalid/').origin;
- const assets={};
- const tags=html.toString().matchAll(/<(img|source|meta)\b(?:[^>"']|"[^"]*"|'[^']*')*>/gi);
- for(const [tag,name] of tags){
-  const attributes=Object.fromEntries([...tag.matchAll(/\s([\w:-]+)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))/g)]
-   .map(([,key,double,single,bare])=>[key.toLowerCase(),double??single??bare]));
-  const social=attributes.property==='og:image'||attributes.name==='twitter:image';
-  const references=name.toLowerCase()==='meta'?(social?[attributes.content]:[]):[attributes.src,...(attributes.srcset||'').split(',').map(item=>item.trim().split(/\s+/)[0])];
-  for(const ref of references.filter(Boolean)){
-   const url=new URL(ref.replace(/&amp;/g,'&'),siteOrigin+permalink);
-   if(url.origin!==siteOrigin)fail('External preview image dependency is not locally verifiable');
-   const assetPath=decodeURIComponent(url.pathname).slice(1);
-   safePathForSite(assetPath);
-   const asset=path.join(out,assetPath);
-   if(!fs.existsSync(asset)||!fs.statSync(asset).isFile())fail('Rendered image is missing: '+url.pathname);
-   assets[url.pathname]=hash(fs.readFileSync(asset));
+ return withBuildSite(files,work,out=>{
+  const page=path.join(out,decodeURIComponent(permalink).replace(/^\//,''),'index.html');if(!fs.existsSync(page))fail('Hugo did not render the selected page (check draft/publication dates)');
+  const html=fs.readFileSync(page),siteOrigin=new URL(files['hugo.toml'].toString().match(/^baseURL\s*=\s*"([^"]+)"/m)?.[1]||'https://invalid.invalid/').origin;
+  const assets={};
+  const tags=html.toString().matchAll(/<(img|source|meta)\b(?:[^>"']|"[^"]*"|'[^']*')*>/gi);
+  for(const [tag,name] of tags){
+   const attributes=Object.fromEntries([...tag.matchAll(/\s([\w:-]+)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))/g)]
+    .map(([,key,double,single,bare])=>[key.toLowerCase(),double??single??bare]));
+   const social=attributes.property==='og:image'||attributes.name==='twitter:image';
+   const references=name.toLowerCase()==='meta'?(social?[attributes.content]:[]):[attributes.src,...(attributes.srcset||'').split(',').map(item=>item.trim().split(/\s+/)[0])];
+   for(const ref of references.filter(Boolean)){
+    const url=new URL(ref.replace(/&amp;/g,'&'),siteOrigin+permalink);
+    if(url.origin!==siteOrigin)fail('External preview image dependency is not locally verifiable');
+    const assetPath=decodeURIComponent(url.pathname).slice(1);
+    safePathForSite(assetPath);
+    const asset=path.join(out,assetPath);
+    if(!fs.existsSync(asset)||!fs.statSync(asset).isFile())fail('Rendered image is missing: '+url.pathname);
+    assets[url.pathname]=hash(fs.readFileSync(asset));
+   }
   }
- }
- return {url:permalink,siteOrigin,htmlHash:hash(html),assets,html:html.toString('base64'),buildRoot:root};
+  return {url:permalink,siteOrigin,htmlHash:hash(html),assets,html:html.toString('base64')};
+ });
 }
 function safePathForSite(p){if(typeof p!=='string'||p.startsWith('/')||p.split('/').some(x=>!x||x==='.'||x==='..')||/[\\\0]/.test(p))fail('Unsafe candidate dependency path');}
 function prepare({localRoot,remote,expectedFoundationId,documentRequest:r}){
@@ -99,12 +104,10 @@ function prepare({localRoot,remote,expectedFoundationId,documentRequest:r}){
  const review={target:r.target,committer:r.committer,operation,path:r.selected,title:parsed.data.title,type:p.type,permalink:url,expectedParent:raw.parent,identity:id,enrollment,ledgerInitialization:!raw.files[LEDGER],files:changed.filter(c=>c.action!=='reuse'),metadata:fields,transformations:built.manifest.changes,sourceDiff:{before:old?.toString('utf8')||'',after:files[r.selected].toString('utf8')},removals:[],retainedFormerAssets:Object.keys(record?.assets||{}).filter(a=>!Object.hasOwn(assets,a))};
  const manifest={version:5,desk:true,target:r.target,expectedRemoteParent:raw.parent,foundationId,identity:nextIdentity,permalink:url,exactChanges:changed,expectedPostInventory:{fileHashes,tree},proof,review,sourcePaths:built.manifest.files,committer:r.committer};
  const payload=changed.filter(c=>c.action!=='reuse').map(c=>({path:c.path,hash:c.after,bytes:files[c.path].toString('base64')}));
- // Build paths are diagnostic, not plan identity. Rendered bytes/hashes are bound.
- delete proof.buildRoot;
  return {id:hash(canonical(manifest)),manifest,review,payload,request:{localRoot,expectedFoundationId,documentRequest:r}};
 }
 function verify(plan,{localRoot,remote}){
  if(canonical(plan.review)!==canonical(plan.approvedReview))fail('Exact review confirmation required');
  const fresh=prepare({...plan.request,localRoot,remote});const plain=clone(plan);delete plain.approvedReview;if(canonical(fresh)!==canonical(plain))fail('Reviewed source, dependencies, parent or plan changed');return true;
 }
-module.exports={prepare,verify,classify,build,buildSite,LEDGER};
+module.exports={prepare,verify,classify,build,withBuildSite,LEDGER};

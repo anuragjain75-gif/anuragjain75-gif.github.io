@@ -7,6 +7,7 @@ const {readRemote}=require('./engine/mock-git.cjs');
 const {locked,recover}=require('./process-lock.cjs');
 const {assertRemovalClear}=require('./provider-runner.cjs');
 const foundation=require('./desk-foundation.cjs');
+const {createWorkspace}=require('./workspace.cjs');
 
 function draftVersion(content){
  const header=/^---\r?\n([\s\S]*?)\r?\n---(?:\r?\n|$)/.exec(content);
@@ -51,24 +52,28 @@ function createRemovalService({engine,provider,stateRoot,storage,deletion,put,co
   if(action){
    if(!published||input.parent!==raw.parent)throw Error('The website changed. Open a new review.');
    if(controlledAttempts||!provider.writesEnabled)throw Error('Website removal requires the standard Writing Desk publishing configuration.');
-   const copy=fs.mkdtempSync(path.join(stateRoot,'captures/removal-'));
-   put(copy,selected,Buffer.from(current.content));
-   const localIdentity=deletion.identity(selected,sha);
-   if(action==='unpublish'&&inventorySourceHash(localIdentity,selected)!==hash(current.content))throw Error('The saved manuscript needs valid UTF-8 before its draft flag can be changed.');
-   const documentRequest={desk:true,removal:action,selected,expectedRemoteParent:raw.parent,expectedSourceHash:hash(current.content),
-    localRevision:sha,localIdentity,
-    draftHash:action==='unpublish'?hash(draftVersion(current.content)):null,
-    work:path.join(stateRoot,'builds'),target:{owner:provider.owner,repo:provider.repo,branch:provider.branch},
-    committer:{...await provider.actor(),time:Math.floor(Date.now()/1000)}};
-   assertRemovalClear(engine,selected);
-   const plan=foundation.prepare({localRoot:copy,remote,documentRequest});
-   if(action==='delete-published'&&plan.review.retainedAssets.some(p=>p.startsWith(path.posix.dirname(selected)+'/')&&selected.endsWith('/index.md')))throw Error('A shared bundle resource must stay at its current path. You can unpublish this entry and keep its local bundle.');
-   local(selected,sha);
-   const snapshot=fs.mkdtempSync(path.join(stateRoot,'snapshots/removal-'));
-   for(const f of plan.payload)put(snapshot,f.path,Buffer.from(f.bytes,'base64'));
-   plan.approvedReview=structuredClone(plan.review);
-   reviewed.operation=engine.prepare({plan,localRoot:copy,remote,snapshot}).operationId;
-   reviewed.details=plan.review;
+   await locked(root,'prepare-removal',async()=>{
+    const workspace=createWorkspace(path.join(stateRoot,'captures'),'removal'),copy=workspace.root;
+    try{
+     put(copy,selected,Buffer.from(current.content));
+     const localIdentity=deletion.identity(selected,sha);
+     if(action==='unpublish'&&inventorySourceHash(localIdentity,selected)!==hash(current.content))throw Error('The saved manuscript needs valid UTF-8 before its draft flag can be changed.');
+     const documentRequest={desk:true,removal:action,selected,expectedRemoteParent:raw.parent,expectedSourceHash:hash(current.content),
+      localRevision:sha,localIdentity,
+      draftHash:action==='unpublish'?hash(draftVersion(current.content)):null,
+      work:path.join(stateRoot,'builds'),target:{owner:provider.owner,repo:provider.repo,branch:provider.branch},
+      committer:{...await provider.actor(),time:Math.floor(Date.now()/1000)}};
+     assertRemovalClear(engine,selected);
+     const plan=foundation.prepare({localRoot:copy,remote,documentRequest});
+     if(action==='delete-published'&&plan.review.retainedAssets.some(p=>p.startsWith(path.posix.dirname(selected)+'/')&&selected.endsWith('/index.md')))throw Error('A shared bundle resource must stay at its current path. You can unpublish this entry and keep its local bundle.');
+     local(selected,sha);
+     const snapshot=fs.mkdtempSync(path.join(stateRoot,'snapshots/removal-'));
+     for(const f of plan.payload)put(snapshot,f.path,Buffer.from(f.bytes,'base64'));
+     plan.approvedReview=structuredClone(plan.review);
+     reviewed.operation=engine.prepare({plan,localRoot:copy,remote,snapshot,beforeJournalCreate:workspace.handoff}).operationId;
+     reviewed.details=plan.review;
+    }finally{workspace.close();}
+   });
   }
   if(!published||action)reviews.set(reviewed.token,reviewed);
   return reviewed;

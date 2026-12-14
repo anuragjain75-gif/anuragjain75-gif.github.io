@@ -1,8 +1,10 @@
 const test=require('node:test'),assert=require('node:assert/strict'),fs=require('fs'),os=require('os'),path=require('path'),crypto=require('crypto'),vm=require('vm');
 const {createDeleteService,TYPES,entryPath}=require('../../scripts/editor-delete.js');
 const api=fs.readFileSync(path.join(__dirname,'../../scripts/editor-api.js'),'utf8');
+const scratch=fs.mkdtempSync(path.join(os.tmpdir(),'lilamaya-delete-tests-'));
+test.after(()=>fs.rmSync(scratch,{recursive:true,force:true}));
 function fixture(options={}){
- const root=fs.mkdtempSync(path.join(os.tmpdir(),'lilamaya-delete-fixture-'));
+ const root=fs.mkdtempSync(path.join(scratch,'fixture-'));
  const primitives=vm.runInNewContext(api.slice(api.indexOf('function storageError('),api.indexOf('function denyRemoteMutation('))+'\n({directory,snapshot,writeExclusive,readLocalFile,saveLocalFile})',{fs,nodePath:path,crypto,repositoryRoot:root,console});
  const service=createDeleteService({...primitives,...options});
  function put(p,bytes='---\r\ntitle: "Synthetic Śāntiḥ"\r\ndraft: true\r\n---\r\nBody  \r\n{{< poetry >}}\r\nSafe\r\n{{< /poetry >}}\r\n'){fs.mkdirSync(path.dirname(root+'/'+p),{recursive:true});fs.writeFileSync(root+'/'+p,bytes);return primitives.readLocalFile(p).sha;}
@@ -59,8 +61,9 @@ test('Payload collision is never overwritten',()=>{
  assert.equal(error.deleteOutcome,'uncertain');assert.deepEqual(fs.readFileSync(f.root+'/'+p),before);
  const directory=f.root+'/backups/editor-deleted/'+error.recoveryId;assert.equal(fs.readFileSync(directory+'/entry','utf8'),'Existing recovery payload');assert.equal(fs.existsSync(directory+'/complete.json'),false);
 });
-test('Cross-filesystem recovery rejected before move',()=>{
+test('Cross-filesystem recovery rejected before move',t=>{
  const f=fixture(),p='content/fragments/x.md',sha=f.put(p),other=fs.mkdtempSync('/dev/shm/lilamaya-delete-fixture-');
+ t.after(()=>fs.rmSync(other,{recursive:true,force:true}));
  if(fs.statSync(f.root).dev===fs.statSync(other).dev)return assert.fail('Cross-filesystem fixture unavailable');
  const service=createDeleteService({...f,directory:(relative,create)=>{
   if(relative==='backups/editor-deleted'){const fd=fs.openSync(other,fs.constants.O_RDONLY|fs.constants.O_DIRECTORY);return {fd,path:`/proc/self/fd/${fd}`,close(){fs.closeSync(fd);}};}
