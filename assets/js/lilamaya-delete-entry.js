@@ -21,10 +21,14 @@ export function mountDeleteControl(document,panel,{type,path,reason,prepare,conf
   let busy=false,review=null,destroyed=false;
   function refresh() {
     const message=reason()||'';
-    button.disabled=!!(busy||message);button.title=message;
-    cancel.disabled=busy;
-    unpublish.disabled=remove.disabled=!!(busy||message);
-    submit.disabled=!!(busy||!review||input.value!=='DELETE'||message);
+    const blocked=!!(busy||message);
+    if(button.title!==message)button.title=message;
+    for(const [control,disabled] of [
+      [button,blocked],[cancel,busy],[unpublish,blocked],[remove,blocked],
+      [submit,blocked||!review||input.value!=='DELETE']
+    ]){
+      if(control.disabled!==disabled)control.disabled=disabled;
+    }
   }
   function close(){if(busy)return;dialog.close();review=null;input.value='';feedback.textContent='';button.focus();}
   function display(value){
