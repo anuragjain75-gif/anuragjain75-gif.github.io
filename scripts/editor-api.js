@@ -1355,8 +1355,11 @@ function validateMetadataSave(path,content,revision,intent) {
 // Derived cards never determine manuscript Save success. Jobs are serialized
 // per document, and every worker receives only a minimal noncredential environment.
 const socialJobs=new Map();
+function supportsSocialCard(path) {
+  return typeof path === "string" && /^content\/(essays|paintings)\/[a-z0-9-]+\/index\.md$/.test(path);
+}
 function socialCardJob(path,revision,check=false){
-  if(!/^content\/(essays|paintings)\/[a-z0-9-]+\/index\.md$/.test(path))return Promise.resolve(null);
+  if(!supportsSocialCard(path))return Promise.resolve(null);
   const perform=()=>new Promise(resolve=>{
     let current;
     try{current=readLocalFile(path);if(current.sha!==revision)throw Error('stale');}
@@ -1395,9 +1398,9 @@ const deletion = require('./editor-delete.js').createDeleteService({directory,sn
     return {items,complete,limitation:'Only stored connections are checked. Body links, external references and shared assets are not exhaustively checked or changed.'};
   }
 });
-function authorizeDeletion(req){
+function authorizeLocalJSON(req,action){
   if(!['127.0.0.1:1314','localhost:1314'].includes(req.headers.host)||!['http://localhost:1313','http://'+req.headers.host].includes(req.headers.origin)||
-    !/^application\/json(?:;|$)/i.test(req.headers['content-type']||''))throw storageError(403,'Deletion requires a JSON request from the local Writing Desk.');
+    !/^application\/json(?:;|$)/i.test(req.headers['content-type']||''))throw storageError(403,action+' requires a JSON request from the local Writing Desk.');
 }
 
 const publicationTarget={owner:GITHUB_OWNER,repo:GITHUB_REPO,branch:GITHUB_BRANCH};
@@ -1460,7 +1463,7 @@ const server = http.createServer(async (req, res) => {
 
   if(req.method==='POST'&&['/api/delete-entry/prepare','/api/delete-entry/confirm','/api/delete-entry/status'].includes(req.url)){
     try{
-      authorizeDeletion(req);
+      authorizeLocalJSON(req,'Deletion');
       const request=JSON.parse(await readRequestBody(req,16384));
       require('./editor-delete.js').entryPath(request.path);
       if((request.action||request.operation||req.url.endsWith('/status'))&&
@@ -1473,6 +1476,25 @@ const server = http.createServer(async (req, res) => {
       res.writeHead(error.statusCode||409,{'Content-Type':'application/json','Cache-Control':'no-store'});
       res.end(JSON.stringify({ok:false,error:error.deleteOutcome==='uncertain'?'Recovery outcome is uncertain. Export your draft and inspect the recovery record before further writes.':error.message,
         outcome:error.deleteOutcome||'unchanged',...(error.recoveryId?{recoveryId:error.recoveryId}:{})}));
+    }
+    return;
+  }
+
+  if(req.method==='POST'&&req.url==='/api/social-card/check'){
+    try{
+      authorizeLocalJSON(req,'Social-card verification');
+      const {path,sha}=JSON.parse(await readRequestBody(req,8192))??{};
+      if(!supportsSocialCard(path)||typeof sha!=='string'||!/^LOCAL:[a-f0-9]{64}$/.test(sha)){
+        throw storageError(400,'An Essay or Painting and its current local revision are required');
+      }
+      if(readLocalFile(path).sha!==sha)throw storageError(409,'The saved manuscript changed.');
+      const socialCard=await socialCardJob(path,sha,true);
+      if(readLocalFile(path).sha!==sha)throw storageError(409,'The saved manuscript changed.');
+      res.writeHead(200,{'Content-Type':'application/json','Cache-Control':'no-store'});
+      res.end(JSON.stringify({ok:true,socialCard}));
+    }catch(error){
+      res.writeHead(error.statusCode||(error instanceof SyntaxError?400:500),{'Content-Type':'application/json','Cache-Control':'no-store'});
+      res.end(JSON.stringify({error:'Social-card verification is unavailable for this revision.'}));
     }
     return;
   }
@@ -2402,9 +2424,11 @@ stage: ${JSON.stringify(stage)}
 
     try {
       const file = readLocalFile(path);
-      res.writeHead(200, {"Content-Type": "application/json"});
-      res.end(JSON.stringify({ok:true,path,sha:file.sha,content:file.content,
-        connections:matter(file.content).data.connections||[],metadata:readDocumentMetadata(file.content,path),socialCard:await socialCardJob(path,file.sha,true),local:true}));
+      const document=JSON.stringify({ok:true,path,sha:file.sha,content:file.content,
+        connections:matter(file.content).data.connections||[],metadata:readDocumentMetadata(file.content,path),
+        checkSocialCard:supportsSocialCard(path),local:true});
+      res.writeHead(200, {"Content-Type": "application/json","Cache-Control":"no-store"});
+      res.end(document);
     } catch (error) {
       console.error("GitHub error:", error.message);
 

@@ -24,8 +24,8 @@ let publicationUI=null;
 function publishEligibility(){
  const saved=getPreviewState();
  const assetsPending=imageInsertionBusy||metadataView?.hasPendingHero();
- const eligible=privateDesk&&!!saved.url&&!assetsPending;
- const reason=eligible?'Publish this saved version.':assetsPending?'Finish and save pending image changes before publishing.':saved.reason;
+ const eligible=privateDesk&&!!saved.url&&!assetsPending&&!socialCardBusy;
+ const reason=eligible?'Publish this saved version.':assetsPending?'Finish and save pending image changes before publishing.':socialCardBusy?'Wait for the social-card operation before publishing.':saved.reason;
  return {eligible,path:documentPath,sha:documentSha,reason};
 }
 let pendingSave = null;
@@ -91,7 +91,8 @@ async function confirmDeletion(review,confirmation){
     localStorage.removeItem('lilamaya-editor-document-path');
     availableDocuments=availableDocuments.filter(item=>item.path!==documentPath);
     documentPath=null;documentSha=null;documentIsLocal=false;savedContent=null;savedConnections='[]';metadataEdits={};metadataType=null;metadataHeroAsset=null;
-    socialCardEpoch++;socialCardResult=null;socialCardBusy=false;acknowledgedDiskKnown=false;deleteBusy=false;
+    resetSocialCard();
+    acknowledgedDiskKnown=false;deleteBusy=false;
     document.querySelector('#codemirror-editor').replaceChildren();showLibraryScreen();renderSaveStatus();
   }catch(error){deleteBusy=false;deleteUncertain=true;acknowledgedDiskKnown=false;renderSaveStatus();throw Error('Entry moved to recovery '+result.recoveryId+', but editor cleanup needs inspection.');}
   const notice=document.createElement('p');notice.className='lilamaya-metadata-note';notice.setAttribute('role','status');notice.textContent='Moved to local recovery: '+result.recoveryId;
@@ -145,12 +146,48 @@ function monitorRemoval({operation,path},initial){
   if(initial)show(initial);else check();
 }
 let socialCardResult=null,socialCardEpoch=0,socialCardBusy=false;
+let activeSocialCardCheck=null;
+function resetSocialCard(result=null){
+  socialCardEpoch++;
+  activeSocialCardCheck=null;
+  socialCardBusy=false;
+  socialCardResult=result;
+}
+async function checkSavedSocialCard(){
+  const check={path:documentPath,sha:documentSha,invalidated:false};
+  activeSocialCardCheck=check;
+  socialCardBusy=true;
+  renderSaveStatus();
+  let result={status:'failed',message:'The saved social card could not be verified.'};
+  try{
+    const response=await fetch(apiBase+'/api/social-card/check',{
+      method:'POST',headers:{'Content-Type':'application/json'},
+      body:JSON.stringify({path:check.path,sha:check.sha}),signal:AbortSignal.timeout(35000)
+    });
+    if(response.ok){
+      const {ok,socialCard}=await response.json();
+      if(ok&&socialCard?.revision===check.sha&&['current','stale','failed'].includes(socialCard.status)){
+        result=socialCard;
+      }
+    }
+  }catch{
+    // Keep verification unavailable and let the author continue editing.
+  }
+  if(activeSocialCardCheck!==check)return;
+  activeSocialCardCheck=null;
+  socialCardBusy=false;
+  if(!check.invalidated&&check.path===documentPath&&check.sha===documentSha&&
+      acknowledgedDiskKnown&&!pendingSave&&!hasUnsavedBufferChanges()&&!metadataView?.hasPendingHero()){
+    socialCardResult=result;
+  }
+  renderSaveStatus();
+}
 function renderSocialCard(){
  const group=document.querySelector('#lilamaya-metadata-panel [data-metadata-field="hero"]');if(!group)return;
  let box=group.querySelector('.lilamaya-social-card-status');
  if(!box){box=document.createElement('div');box.className='lilamaya-social-card-status';const message=document.createElement('p');message.className='lilamaya-metadata-note';message.setAttribute('role','status');const retry=document.createElement('button');retry.type='button';retry.className='secondary-action';retry.textContent='Retry Social Card';retry.addEventListener('click',retrySocialCard);box.append(message,retry);group.append(box);}
  const status=socialCardResult?.status;
- let message=socialCardBusy?'Updating social card…':status==='updated'?'Last saved version: social card updated.':status==='current'?'Social card is current for the saved version.':status==='failed'?'Last saved version: social-card update failed. You can retry without saving again.':status==='stale'?'Social card needs updating. Save relevant changes or retry the saved version.':'Social-card status unavailable.';
+ let message=activeSocialCardCheck?'Checking the saved social card…':socialCardBusy?'Updating social card…':status==='updated'?'Last saved version: social card updated.':status==='current'?'Social card is current for the saved version.':status==='failed'?'Social-card verification or update failed. You can retry without saving again.':status==='stale'?'Social card needs updating. Save relevant changes or retry the saved version.':'Social-card status unavailable.';
  if(status==='failed'&&typeof socialCardResult.message==='string')message+=' '+socialCardResult.message.slice(0,400);
  const paragraph=box.querySelector('p');if(paragraph.textContent!==message)paragraph.textContent=message;
  const retry=box.querySelector('button'),hidden=status==='updated'||status==='current',disabled=socialCardBusy||documentLoading||!acknowledgedDiskKnown||pendingSave!==null||hasUnsavedBufferChanges();if(retry.hidden!==hidden)retry.hidden=hidden;if(retry.disabled!==disabled)retry.disabled=disabled;const title=disabled?'Preserve and save pending manuscript changes before retrying.':'Update only the saved document’s social card.';if(retry.title!==title)retry.title=title;
@@ -276,6 +313,7 @@ function renderSaveStatus(state = saveSafety?.state()) {
     : "Save failed — preserve your draft and review the warning.";
   else if (saveValidationError) text = "Save failed — " + saveValidationError;
   else if (richEditor && savedContent !== null) text = hasUnsavedBufferChanges() ? "Unsaved" : "Saved";
+  if(activeSocialCardCheck&&(text==="Unsaved"||metadataView?.hasPendingHero()))activeSocialCardCheck.invalidated=true;
   if (status.textContent !== text) status.textContent = text;
   deleteView?.refresh();
   renderPreviewButton(state);
@@ -356,7 +394,7 @@ function initializeSaveSafety() {
         throw new Error("The save acknowledgment belongs to a different editor.");
       }
       documentSha=result.sha;
-      socialCardEpoch++;socialCardBusy=false;socialCardResult=result.socialCard||null;
+      resetSocialCard(result.socialCard||null);
       savedContent=draft.markdown;
       if(JSON.stringify(draft.metadata?.changes?.hero)===JSON.stringify(metadataEdits.hero)&&JSON.stringify(draft.metadata?.heroAsset)===JSON.stringify(metadataHeroAsset))metadataView?.heroSaved();
       savedConnections=JSON.stringify(draft.connections);
@@ -554,8 +592,10 @@ async function loadDocument(path) {
   if (documentLoading) throw new Error("Another manuscript is still opening.");
   const previousEditor = richEditor;
   const previousBuffer = currentBufferIdentity();
+  if(activeSocialCardCheck)activeSocialCardCheck.invalidated=true;
   documentLoading = true;
   renderSaveStatus();
+  let checkSocialCard=false;
   try {
   const data = await fetchDocument(path);
   if (previousEditor !== richEditor || previousBuffer !== currentBufferIdentity() ||
@@ -650,7 +690,7 @@ async function loadDocument(path) {
   titlePanel.append(titleRow, titleMeta);
   deleteView?.destroy();deleteView=null;
   metadataView?.destroy();
-  socialCardEpoch++;socialCardBusy=false;socialCardResult=data.socialCard||null;
+  resetSocialCard();
   metadataEdits={};metadataType=data.metadata?.type||null;metadataHeroAsset=data.metadata?.heroAsset||null;
   const metadataPanel = createMetadataPanel(document, data.metadata,
     availableDocuments.find(item => item.path === documentPath)?.permalink, window.location.origin,
@@ -707,9 +747,11 @@ async function loadDocument(path) {
   savedConnections = JSON.stringify(collectDocumentConnections());
   acknowledgedDiskKnown = true;
   saveValidationError = null;
+  checkSocialCard=data.checkSocialCard===true;
   } finally {
     documentLoading = false;
-    renderSaveStatus();
+    if(checkSocialCard)void checkSavedSocialCard();
+    else renderSaveStatus();
   }
 }
 
@@ -945,6 +987,7 @@ async function saveDocument() {
       }
       pendingSave = draft;
       pendingEditor = richEditor;
+      if(activeSocialCardCheck)activeSocialCardCheck.invalidated=true;
       renderSaveStatus();
       const response=await fetch(apiBase+"/api/save",{method:"POST",headers:{"Content-Type":"application/json"},
         body:JSON.stringify({path:draft.path,content:draft.markdown,sha:draft.revision,connections:draft.connections,metadata:draft.metadata})});

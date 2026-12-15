@@ -40,6 +40,24 @@ remote bytes and the local lock match. Verify the release checksums again before
 starting the updated Desk. Deploy the publisher files as one checkout so all
 running publisher processes use the same workspace and locking protocol.
 
+## Writing Desk startup
+
+The document endpoint returns the saved manuscript, revision, connections, and
+editing metadata together. Once the editor is ready, it checks the social card
+for that revision in the background. Preview and Save remain available under
+their existing rules. Publish, Delete, and manual social-card retry wait for an
+in-flight check. A failed check leaves card freshness unknown. Publication
+continues to perform its own validation. Switching the manuscript, editing, or
+saving can invalidate the background result.
+
+The library still builds its permalink map through `hugo list all`. The
+generated site alone cannot prove that its pages and draft mappings reflect the
+current source and configuration. A future local inventory could be emitted
+from the same Hugo build, with source paths and draft flags, and used only when
+the Desk can verify a complete matching build generation. If generation
+freshness cannot be established, resolve the inventory through Hugo. Keep that
+local cache separate from the publisher's authoritative catalog.
+
 ## Publication capture retirement
 
 The Desk retires eligible new captures under the publisher lock after an
