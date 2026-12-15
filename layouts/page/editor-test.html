@@ -134,6 +134,11 @@
     </div>
 </main>
 
-{{ $editor := resources.Get "js/editor-test.js" | js.Build }}
-<script type="module" src="{{ $editor.RelPermalink }}"></script>
+{{ if hugo.IsServer }}
+    {{ $editor := resources.Get "js/editor-test.js" | js.Build (dict "targetPath" "js/editor-test-local.js" "minify" true) | fingerprint "sha256" }}
+    <script type="module" src="{{ $editor.RelPermalink }}" integrity="{{ $editor.Data.Integrity }}"></script>
+{{ else }}
+    {{ $editor := resources.Get "js/editor-test.js" | js.Build }}
+    <script type="module" src="{{ $editor.RelPermalink }}"></script>
+{{ end }}
 {{ end }}

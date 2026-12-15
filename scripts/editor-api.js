@@ -1416,16 +1416,17 @@ function serveWritingDesk(req,res){
   if(!route.startsWith("/")||route.startsWith("//")||route.includes("\\")||
     new URL(route,"http://localhost:1313").pathname!==route)return false;
   const desk=route==="/editor-test/";
+  const editorBundle=/^\/js\/editor-test-local\.[a-f0-9]{64}\.js$/.test(route);
   const image=/^\/(?:images|essays|fragments|paintings|people|works|ideas|traditions|places|journeys)\/[^?#]+\.(?:png|jpe?g|webp|gif|avif|ico)$/i.test(route);
   const font=/^\/fonts\/[a-zA-Z0-9/_-]+\.woff2$/.test(route);
-  if(!desk&&!image&&!font&&!/^\/(?:js\/(?:editor-test|search|share)\.js|css\/style\.min\.[a-f0-9]+\.css|vendor\/milkdown\/crepe\/theme\/(?:common|crepe)\/style\.css)$/.test(route))return false;
+  if(!desk&&!editorBundle&&!image&&!font&&!/^\/(?:js\/(?:editor-test|search|share)\.js|css\/style\.min\.[a-f0-9]+\.css|vendor\/milkdown\/crepe\/theme\/(?:common|crepe)\/style\.css)$/.test(route))return false;
   const upstream=http.get({hostname:"127.0.0.1",port:1313,path:route,headers:{Host:"localhost:1313"}},response=>{
     const type=desk?"text/html; charset=utf-8":route.endsWith(".js")?"text/javascript":
       font?"font/woff2":image?response.headers["content-type"]:"text/css";
     if(response.statusCode!==200||(image&&!/^image\/(?:png|jpeg|webp|gif|avif|x-icon|vnd\.microsoft\.icon)$/.test(type||""))){
       if(!desk){
         response.resume();
-        res.writeHead(404,{"Content-Type":"text/plain"});
+        res.writeHead(404,{"Content-Type":"text/plain","Cache-Control":"no-store"});
         res.end("Writing Desk asset unavailable.");
         return;
       }
@@ -1434,7 +1435,8 @@ function serveWritingDesk(req,res){
       res.end("Start local Hugo on port 1313 to open the Writing Desk.");
       return;
     }
-    res.writeHead(200,{"Content-Type":type,"Cache-Control":"no-store","X-Content-Type-Options":"nosniff",
+    const cacheControl=editorBundle?"private, max-age=31536000, immutable":"no-store";
+    res.writeHead(200,{"Content-Type":type,"Cache-Control":cacheControl,"X-Content-Type-Options":"nosniff",
       "Content-Security-Policy":"script-src 'self'; object-src 'none'; frame-ancestors 'none'; base-uri 'none'"});
     response.on("error",()=>res.destroy());
     response.pipe(res);
@@ -1451,6 +1453,7 @@ function serveWritingDesk(req,res){
 
 const server = http.createServer(async (req, res) => {
   if(await publisher.handle(req,res)||serveWritingDesk(req,res))return;
+  res.setHeader("Cache-Control", "no-store");
   res.setHeader("Access-Control-Allow-Origin", "http://localhost:1313");
   res.setHeader("Access-Control-Allow-Methods", "GET, POST, OPTIONS");
   res.setHeader("Access-Control-Allow-Headers", "Content-Type");
