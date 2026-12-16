@@ -446,9 +446,6 @@ function showEditorScreen() {
 const privateDesk = location.protocol === "http:" &&
   ["localhost", "127.0.0.1"].includes(location.hostname) && location.port === "1314";
 const apiBase = privateDesk ? location.origin : "http://localhost:1314";
-if (location.origin === "http://localhost:1313") {
-  location.replace(apiBase + "/editor-test/");
-}
 
 async function fetchDocument(path) {
   const response = await fetch(
@@ -1706,4 +1703,8 @@ async function loadEditor() {
   }
 }
 
-loadEditor();
+if (location.origin === "http://localhost:1313") {
+  location.replace(apiBase + "/writing-desk/" + location.search + location.hash);
+} else {
+  loadEditor();
+}

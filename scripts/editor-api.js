@@ -1412,15 +1412,24 @@ const publisher=require('./publishing/service.cjs').createPublisher({root:reposi
 // Serve only the desk and its built assets on the private publication origin.
 function serveWritingDesk(req,res){
   if(req.method!=="GET"||!["localhost:1314","127.0.0.1:1314"].includes(req.headers.host))return false;
-  const route=req.url;
+  const queryIndex=req.url.indexOf("?");
+  const route=queryIndex===-1?req.url:req.url.slice(0,queryIndex);
   if(!route.startsWith("/")||route.startsWith("//")||route.includes("\\")||
-    new URL(route,"http://localhost:1313").pathname!==route)return false;
-  const desk=route==="/editor-test/";
+    req.url.includes("#")||new URL(route,"http://localhost:1313").pathname!==route)return false;
+  const desk=route==="/writing-desk/";
+  if(["/editor-test/","/editor-test","/writing-desk"].includes(route)){
+    const query=queryIndex===-1?"":req.url.slice(queryIndex);
+    res.writeHead(308,{"Location":"/writing-desk/"+query,"Cache-Control":"no-store"});
+    res.end();
+    return true;
+  }
+  if(!desk&&queryIndex!==-1)return false;
   const editorBundle=/^\/js\/editor-test-local\.[a-f0-9]{64}\.js$/.test(route);
   const image=/^\/(?:images|essays|fragments|paintings|people|works|ideas|traditions|places|journeys)\/[^?#]+\.(?:png|jpe?g|webp|gif|avif|ico)$/i.test(route);
   const font=/^\/fonts\/[a-zA-Z0-9/_-]+\.woff2$/.test(route);
   if(!desk&&!editorBundle&&!image&&!font&&!/^\/(?:js\/(?:editor-test|search|share)\.js|css\/style\.min\.[a-f0-9]+\.css|vendor\/milkdown\/crepe\/theme\/(?:common|crepe)\/style\.css)$/.test(route))return false;
-  const upstream=http.get({hostname:"127.0.0.1",port:1313,path:route,headers:{Host:"localhost:1313"}},response=>{
+  // Keep Hugo's draft source route private to the local preview server.
+  const upstream=http.get({hostname:"127.0.0.1",port:1313,path:desk?"/editor-test/":route,headers:{Host:"localhost:1313"}},response=>{
     const type=desk?"text/html; charset=utf-8":route.endsWith(".js")?"text/javascript":
       font?"font/woff2":image?response.headers["content-type"]:"text/css";
     if(response.statusCode!==200||(image&&!/^image\/(?:png|jpeg|webp|gif|avif|x-icon|vnd\.microsoft\.icon)$/.test(type||""))){

@@ -42,6 +42,11 @@ running publisher processes use the same workspace and locking protocol.
 
 ## Writing Desk startup
 
+The Linux Mint launcher opens `http://localhost:1314/writing-desk/` directly.
+The local API redirects old `/editor-test/` bookmarks on port 1314 and proxies
+the canonical route to Hugo's draft-only editor page on port 1313. Preview
+pages still open on port 1313 in a separate tab.
+
 The document endpoint returns the saved manuscript, revision, connections, and
 editing metadata together. Once the editor is ready, it checks the social card
 for that revision in the background. Preview and Save remain available under
